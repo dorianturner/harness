@@ -1,0 +1,33 @@
+#[derive(Clone)]
+pub enum Event {
+    UserPromptSubmitted {
+        text: String,
+    },
+    ModelStreamStarted,
+    ModelTokenReceived {
+        token: String,
+    },
+    ModelStreamFinished,
+    ModelStreamFailed {
+        error: String,
+    },
+    ModelStreamInterrupted,
+    StreamInterruptRequested,
+    UsageUpdated {
+        input_tokens: usize,
+        output_tokens: usize,
+    },
+    ProviderConfigureRequested {
+        provider_id: String,
+        api_key: Option<String>,
+        model: Option<String>,
+    },
+    ProviderConfigured {
+        provider_id: String,
+        model: Option<String>,
+    },
+    ProviderConfigurationFailed {
+        error: String,
+    },
+    QuitRequested,
+}

@@ -1,0 +1,103 @@
+use crate::core::events::Event;
+use crate::core::model::MessageRole;
+
+#[derive(Clone, Debug)]
+pub struct ConversationItem {
+    pub role: MessageRole,
+    pub content: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AppState {
+    pub conversation: Vec<ConversationItem>,
+    pub current_response: String,
+    pub is_streaming: bool,
+    pub input_tokens: usize,
+    pub output_tokens: usize,
+    pub provider_id: String,
+    pub provider_model: Option<String>,
+    pub status_message: Option<String>,
+    pub should_quit: bool,
+}
+
+impl AppState {
+    pub fn new(provider_id: String, provider_model: Option<String>) -> Self {
+        Self {
+            provider_id,
+            provider_model,
+            ..Self::default()
+        }
+    }
+
+    pub fn handle_event(&mut self, event: &Event) {
+        match event {
+            Event::UserPromptSubmitted { text } => {
+                self.conversation.push(ConversationItem {
+                    role: MessageRole::User,
+                    content: text.clone(),
+                });
+            }
+            Event::ModelStreamStarted => {
+                self.current_response.clear();
+                self.is_streaming = true;
+            }
+            Event::ModelTokenReceived { token } => {
+                self.current_response.push_str(token);
+            }
+            Event::ModelStreamFinished => {
+                if !self.current_response.is_empty() {
+                    self.conversation.push(ConversationItem {
+                        role: MessageRole::Assistant,
+                        content: self.current_response.clone(),
+                    });
+                }
+                self.current_response.clear();
+                self.is_streaming = false;
+            }
+            Event::ModelStreamFailed { error } => {
+                self.conversation.push(ConversationItem {
+                    role: MessageRole::Assistant,
+                    content: format!("Model stream failed: {error}"),
+                });
+                self.current_response.clear();
+                self.is_streaming = false;
+            }
+            Event::ModelStreamInterrupted => {
+                if !self.current_response.is_empty() {
+                    self.conversation.push(ConversationItem {
+                        role: MessageRole::Assistant,
+                        content: self.current_response.clone(),
+                    });
+                }
+                self.current_response.clear();
+                self.is_streaming = false;
+                self.status_message = Some("stream interrupted".to_owned());
+            }
+            Event::UsageUpdated {
+                input_tokens,
+                output_tokens,
+            } => {
+                self.input_tokens = *input_tokens;
+                self.output_tokens = *output_tokens;
+            }
+            Event::ProviderConfigureRequested { provider_id, .. } => {
+                self.status_message = Some(format!("configuring provider: {provider_id}"));
+            }
+            Event::ProviderConfigured { provider_id, model } => {
+                self.provider_id = provider_id.clone();
+                self.provider_model = model.clone();
+                self.status_message = Some(match model {
+                    Some(model) => format!("provider set to {provider_id} ({model})"),
+                    None => format!("provider set to {provider_id}"),
+                });
+            }
+            Event::ProviderConfigurationFailed { error } => {
+                self.status_message = Some(format!("provider error: {error}"));
+            }
+            Event::QuitRequested => {
+                self.should_quit = true;
+            }
+            Event::StreamInterruptRequested => {}
+        }
+    }
+}

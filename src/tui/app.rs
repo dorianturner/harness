@@ -1,0 +1,981 @@
+use std::time::{Duration, Instant};
+
+use ratatui::{
+    Frame,
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Clear, Paragraph, Wrap},
+};
+use ratatui_markdown::{markdown::MarkdownRenderer, theme::ThemeConfig};
+
+use crate::core::commands::command_definitions;
+use crate::core::events::Event;
+use crate::core::model::MessageRole;
+use crate::core::state::AppState;
+use crate::infra::event_bus::EventBus;
+use crate::providers::catalog::{ProviderDefinition, provider_definitions};
+use crate::tui::input::InputEvent;
+
+pub struct TuiApp {
+    state: AppState,
+    input: String,
+    bus: EventBus,
+    panel: Option<Panel>,
+    autocomplete_selected: usize,
+    cursor_visible: bool,
+    conversation_scroll: u16,
+    conversation_max_scroll: u16,
+    follow_conversation: bool,
+    last_ctrl_c: Option<Instant>,
+}
+
+enum Panel {
+    Help,
+    ProviderMenu {
+        selected: usize,
+    },
+    ProviderApiKey {
+        provider_id: String,
+        input: String,
+    },
+    ProviderModel {
+        provider_id: String,
+        api_key: String,
+        selected: usize,
+    },
+}
+
+impl TuiApp {
+    pub fn new(bus: EventBus, provider_id: String, provider_model: Option<String>) -> Self {
+        Self {
+            state: AppState::new(provider_id, provider_model),
+            input: String::new(),
+            bus,
+            panel: None,
+            autocomplete_selected: 0,
+            cursor_visible: true,
+            conversation_scroll: 0,
+            conversation_max_scroll: 0,
+            follow_conversation: true,
+            last_ctrl_c: None,
+        }
+    }
+
+    pub fn tick(&mut self) {
+        self.cursor_visible = !self.cursor_visible;
+    }
+
+    pub fn handle_event(&mut self, event: &Event) {
+        self.state.handle_event(event);
+
+        match event {
+            Event::UserPromptSubmitted { .. }
+            | Event::ModelStreamStarted
+            | Event::ModelTokenReceived { .. }
+            | Event::ModelStreamFinished
+            | Event::ModelStreamFailed { .. }
+                if self.follow_conversation =>
+            {
+                self.scroll_conversation_to_bottom();
+            }
+            _ => {}
+        }
+    }
+
+    pub fn handle_input(&mut self, input: InputEvent) {
+        if self.panel.is_some() {
+            self.handle_panel_input(input);
+            return;
+        }
+
+        match input {
+            InputEvent::Character(character) => {
+                self.input.push(character);
+                self.reset_autocomplete();
+            }
+            InputEvent::Backspace => {
+                self.input.pop();
+                self.reset_autocomplete();
+            }
+            InputEvent::Tab => {
+                self.accept_autocomplete();
+            }
+            InputEvent::Submit => {
+                let text = self.input.trim().to_owned();
+                if !text.is_empty() && !self.state.is_streaming {
+                    self.input.clear();
+                    self.submit_prompt_or_command(text);
+                }
+            }
+            InputEvent::Up => {
+                self.move_autocomplete_up();
+            }
+            InputEvent::Down => {
+                self.move_autocomplete_down();
+            }
+            InputEvent::PageUp => {
+                self.scroll_conversation_up(8);
+            }
+            InputEvent::PageDown => {
+                self.scroll_conversation_down(8);
+            }
+            InputEvent::ScrollUp => {
+                self.scroll_conversation_up(3);
+            }
+            InputEvent::ScrollDown => {
+                self.scroll_conversation_down(3);
+            }
+            InputEvent::Home => {
+                self.scroll_conversation_to_top();
+            }
+            InputEvent::End => {
+                self.scroll_conversation_to_bottom();
+            }
+            InputEvent::Escape => {
+                self.bus.send(Event::QuitRequested);
+            }
+            InputEvent::Quit => {
+                self.handle_ctrl_c();
+            }
+        }
+    }
+
+    pub fn should_quit(&self) -> bool {
+        self.state.should_quit
+    }
+
+    pub fn render(&mut self, frame: &mut Frame<'_>) {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(1),
+                Constraint::Length(3),
+                Constraint::Length(1),
+            ])
+            .split(frame.area());
+
+        let conversation_width = conversation_content_width(chunks[0]);
+        let conversation_lines = self.conversation_lines(conversation_width);
+        let conversation_scroll = self.effective_conversation_scroll(
+            conversation_lines.len(),
+            conversation_view_height(chunks[0]),
+        );
+        self.conversation_max_scroll = max_conversation_scroll(
+            conversation_lines.len(),
+            conversation_view_height(chunks[0]),
+        );
+        if self.follow_conversation {
+            self.conversation_scroll = self.conversation_max_scroll;
+        } else {
+            self.conversation_scroll = self.conversation_scroll.min(self.conversation_max_scroll);
+        }
+        let conversation = Paragraph::new(conversation_lines)
+            .block(
+                Block::default()
+                    .title(self.conversation_title())
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::DarkGray)),
+            )
+            .scroll((conversation_scroll, 0));
+
+        let input = Paragraph::new(self.input_line()).block(
+            Block::default()
+                .title("Prompt")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan)),
+        );
+
+        let status = Paragraph::new(self.status_line());
+
+        frame.render_widget(conversation, chunks[0]);
+        frame.render_widget(input, chunks[1]);
+        frame.render_widget(Clear, chunks[2]);
+        frame.render_widget(status, chunks[2]);
+
+        self.render_autocomplete(frame, chunks[1]);
+
+        if let Some(panel) = &self.panel {
+            self.render_panel(frame, panel);
+        }
+    }
+
+    fn submit_prompt_or_command(&mut self, text: String) {
+        match text.as_str() {
+            "/help" => {
+                self.panel = Some(Panel::Help);
+            }
+            "/provider" => {
+                self.panel = Some(Panel::ProviderMenu { selected: 0 });
+            }
+            _ if text.starts_with('/') => {
+                self.bus.send(Event::ProviderConfigurationFailed {
+                    error: format!("unknown command: {text}"),
+                });
+            }
+            _ => {
+                self.bus.send(Event::UserPromptSubmitted { text });
+            }
+        }
+    }
+
+    fn handle_panel_input(&mut self, input: InputEvent) {
+        match input {
+            InputEvent::Escape => {
+                self.panel = None;
+            }
+            InputEvent::Quit => {
+                self.handle_ctrl_c();
+            }
+            InputEvent::Tab
+            | InputEvent::PageUp
+            | InputEvent::PageDown
+            | InputEvent::ScrollUp
+            | InputEvent::ScrollDown
+            | InputEvent::Home
+            | InputEvent::End => {}
+            InputEvent::Up => {
+                if let Some(Panel::ProviderMenu { selected }) = &mut self.panel {
+                    *selected = selected.saturating_sub(1);
+                } else if let Some(Panel::ProviderModel {
+                    provider_id,
+                    selected,
+                    ..
+                }) = &mut self.panel
+                {
+                    let last = provider_models(provider_id).len().saturating_sub(1);
+                    *selected = selected.saturating_sub(1).min(last);
+                }
+            }
+            InputEvent::Down => {
+                if let Some(Panel::ProviderMenu { selected }) = &mut self.panel {
+                    let last = provider_definitions().len().saturating_sub(1);
+                    *selected = (*selected + 1).min(last);
+                } else if let Some(Panel::ProviderModel {
+                    provider_id,
+                    selected,
+                    ..
+                }) = &mut self.panel
+                {
+                    let last = provider_models(provider_id).len().saturating_sub(1);
+                    *selected = (*selected + 1).min(last);
+                }
+            }
+            InputEvent::Backspace => match &mut self.panel {
+                Some(Panel::ProviderApiKey { input, .. }) => {
+                    input.pop();
+                }
+                _ => {}
+            },
+            InputEvent::Character(character) => match &mut self.panel {
+                Some(Panel::ProviderMenu { selected }) if character.is_ascii_digit() => {
+                    if let Some(index) = character.to_digit(10).map(|digit| digit as usize) {
+                        if index > 0 && index <= provider_definitions().len() {
+                            *selected = index - 1;
+                        }
+                    }
+                }
+                Some(Panel::ProviderApiKey { input, .. }) => {
+                    input.push(character);
+                }
+                Some(Panel::ProviderModel {
+                    provider_id,
+                    selected,
+                    ..
+                }) if character.is_ascii_digit() => {
+                    if let Some(index) = character.to_digit(10).map(|digit| digit as usize) {
+                        if index > 0 && index <= provider_models(provider_id).len() {
+                            *selected = index - 1;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            InputEvent::Submit => match self.panel.take() {
+                Some(Panel::Help) => {}
+                Some(Panel::ProviderMenu { selected }) => {
+                    if let Some(provider) = provider_definitions().get(selected) {
+                        self.start_provider_configuration(provider);
+                    }
+                }
+                Some(Panel::ProviderApiKey { provider_id, input }) => {
+                    let default_model = provider_definitions()
+                        .iter()
+                        .find(|provider| provider.id == provider_id)
+                        .and_then(|provider| provider.default_model)
+                        .unwrap_or_default();
+                    let selected = provider_models(&provider_id)
+                        .iter()
+                        .position(|model| model.id == default_model)
+                        .unwrap_or_default();
+
+                    self.panel = Some(Panel::ProviderModel {
+                        provider_id,
+                        api_key: input,
+                        selected,
+                    });
+                }
+                Some(Panel::ProviderModel {
+                    provider_id,
+                    api_key,
+                    selected,
+                }) => {
+                    let model = provider_models(&provider_id)
+                        .get(selected)
+                        .map(|model| model.id.to_owned());
+
+                    self.bus.send(Event::ProviderConfigureRequested {
+                        provider_id,
+                        api_key: if api_key.is_empty() {
+                            None
+                        } else {
+                            Some(api_key)
+                        },
+                        model,
+                    });
+                }
+                None => {}
+            },
+        }
+    }
+
+    fn start_provider_configuration(&mut self, provider: &ProviderDefinition) {
+        if provider.requires_api_key {
+            self.panel = Some(Panel::ProviderApiKey {
+                provider_id: provider.id.to_owned(),
+                input: String::new(),
+            });
+        } else {
+            let selected = provider
+                .models
+                .iter()
+                .position(|model| Some(model.id) == provider.default_model)
+                .unwrap_or_default();
+
+            self.panel = Some(Panel::ProviderModel {
+                provider_id: provider.id.to_owned(),
+                api_key: String::new(),
+                selected,
+            });
+        }
+    }
+
+    fn render_panel(&self, frame: &mut Frame<'_>, panel: &Panel) {
+        let area = centered_rect(76, 70, frame.area());
+        let lines = match panel {
+            Panel::Help => self.help_lines(),
+            Panel::ProviderMenu { selected } => self.provider_menu_lines(*selected),
+            Panel::ProviderApiKey { provider_id, input } => {
+                let masked_key = "*".repeat(input.len());
+                vec![
+                    Line::from(format!("Provider: {provider_id}")),
+                    Line::from(""),
+                    Line::from("Enter API key:"),
+                    Line::from(masked_key),
+                    Line::from(""),
+                    Line::from("Enter continues | Esc cancels | Ctrl-C quits"),
+                ]
+            }
+            Panel::ProviderModel {
+                provider_id,
+                selected,
+                ..
+            } => self.provider_model_lines(provider_id, *selected),
+        };
+
+        let paragraph = Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .title("Command")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Magenta)),
+            )
+            .alignment(Alignment::Left)
+            .wrap(Wrap { trim: false });
+
+        frame.render_widget(Clear, area);
+        frame.render_widget(paragraph, area);
+    }
+
+    fn help_lines(&self) -> Vec<Line<'static>> {
+        let mut lines = vec![Line::from(vec![Span::styled(
+            "Available options",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )])];
+
+        for command in command_definitions() {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    command.name,
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(format!("  {}", command.description)),
+            ]));
+        }
+
+        lines.push(Line::from(""));
+        lines.push(Line::from("Enter or Esc closes | Ctrl-C quits"));
+        lines
+    }
+
+    fn provider_menu_lines(&self, selected: usize) -> Vec<Line<'static>> {
+        let mut lines = vec![
+            Line::from("Choose provider:"),
+            Line::from(""),
+            Line::from("Use Up/Down or number keys, then Enter."),
+            Line::from(""),
+        ];
+
+        for (index, provider) in provider_definitions().iter().enumerate() {
+            let marker = if index == selected { ">" } else { " " };
+            let key_label = if provider.requires_api_key {
+                "requires API key"
+            } else {
+                "no API key"
+            };
+
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{marker} {}. {}", index + 1, provider.name),
+                    Style::default()
+                        .fg(if index == selected {
+                            Color::Yellow
+                        } else {
+                            Color::Cyan
+                        })
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(format!(" ({key_label})")),
+            ]));
+            lines.push(Line::from(format!("   {}", provider.description)));
+        }
+
+        lines.push(Line::from(""));
+        lines.push(Line::from("Esc cancels | Ctrl-C quits"));
+        lines
+    }
+
+    fn provider_model_lines(&self, provider_id: &str, selected: usize) -> Vec<Line<'static>> {
+        let mut lines = vec![
+            Line::from(format!("Provider: {provider_id}")),
+            Line::from(""),
+            Line::from("Choose model:"),
+            Line::from(""),
+        ];
+
+        for (index, model) in provider_models(provider_id).iter().enumerate() {
+            let marker = if index == selected { ">" } else { " " };
+            lines.push(Line::from(vec![Span::styled(
+                format!("{marker} {}. {}", index + 1, model.id),
+                Style::default()
+                    .fg(if index == selected {
+                        Color::Yellow
+                    } else {
+                        Color::Cyan
+                    })
+                    .add_modifier(Modifier::BOLD),
+            )]));
+            lines.push(Line::from(format!("   {}", model.description)));
+        }
+
+        lines.push(Line::from(""));
+        lines.push(Line::from(
+            "Use Up/Down or number keys | Enter applies | Esc cancels",
+        ));
+        lines
+    }
+
+    fn conversation_lines(&self, width: u16) -> Vec<Line<'static>> {
+        let mut lines = Vec::new();
+
+        for item in &self.state.conversation {
+            let label = match item.role {
+                MessageRole::System => "system",
+                MessageRole::User => "you",
+                MessageRole::Assistant => "assistant",
+            };
+
+            lines.push(Line::from(vec![Span::styled(
+                format!("{label}:"),
+                role_style(&item.role).add_modifier(Modifier::BOLD),
+            )]));
+
+            if matches!(item.role, MessageRole::Assistant) {
+                lines.extend(markdown_lines(&item.content, width));
+            } else {
+                lines.extend(
+                    item.content
+                        .lines()
+                        .flat_map(|line| wrap_plain_line(line, width, role_style(&item.role))),
+                );
+            }
+            lines.push(Line::from(""));
+        }
+
+        if self.state.is_streaming || !self.state.current_response.is_empty() {
+            lines.push(Line::from(vec![Span::styled(
+                "assistant:",
+                role_style(&MessageRole::Assistant).add_modifier(Modifier::BOLD),
+            )]));
+            lines.extend(markdown_lines(&self.state.current_response, width));
+        }
+
+        lines
+    }
+
+    fn status_line(&self) -> Line<'static> {
+        let stream_status = if self.state.is_streaming {
+            "streaming"
+        } else {
+            "idle"
+        };
+
+        Line::from(vec![
+            Span::styled(stream_status, Style::default().fg(Color::Green)),
+            Span::raw(" | provider: "),
+            Span::styled(
+                self.state.provider_id.clone(),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                self.state
+                    .provider_model
+                    .as_ref()
+                    .map(|model| format!(":{model}"))
+                    .unwrap_or_default(),
+                Style::default().fg(Color::Cyan),
+            ),
+            Span::raw(format!(
+                " | in: {} out: {} | ",
+                self.state.input_tokens, self.state.output_tokens
+            )),
+            Span::styled("/help", Style::default().fg(Color::Yellow)),
+        ])
+    }
+
+    fn input_line(&self) -> Line<'static> {
+        let cursor_style = if self.cursor_visible {
+            Style::default().bg(Color::Cyan).fg(Color::Black)
+        } else {
+            Style::default()
+        };
+
+        Line::from(vec![
+            Span::styled(self.input.clone(), Style::default().fg(Color::White)),
+            Span::styled(" ", cursor_style),
+        ])
+    }
+
+    fn render_autocomplete(&self, frame: &mut Frame<'_>, input_area: Rect) {
+        let suggestions = self.command_suggestions();
+
+        if suggestions.is_empty() || self.panel.is_some() {
+            return;
+        }
+
+        let height = (suggestions.len() as u16 + 2).min(8);
+        let y = input_area.y.saturating_sub(height);
+        let area = Rect {
+            x: input_area.x,
+            y,
+            width: input_area.width,
+            height,
+        };
+        let lines = suggestions
+            .iter()
+            .enumerate()
+            .map(|(index, command)| {
+                let marker = if index == self.autocomplete_selected {
+                    ">"
+                } else {
+                    " "
+                };
+                Line::from(vec![
+                    Span::styled(
+                        format!("{marker} {}", command.name),
+                        Style::default()
+                            .fg(if index == self.autocomplete_selected {
+                                Color::Yellow
+                            } else {
+                                Color::Cyan
+                            })
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(format!("  {}", command.description)),
+                ])
+            })
+            .collect::<Vec<_>>();
+
+        let popup = Paragraph::new(lines).block(
+            Block::default()
+                .title("Complete")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan)),
+        );
+
+        frame.render_widget(Clear, area);
+        frame.render_widget(popup, area);
+    }
+
+    fn command_suggestions(&self) -> Vec<&'static crate::core::commands::CommandDefinition> {
+        if !self.input.starts_with('/') {
+            return Vec::new();
+        }
+
+        command_definitions()
+            .iter()
+            .filter(|command| command.name.starts_with(self.input.as_str()))
+            .collect()
+    }
+
+    fn reset_autocomplete(&mut self) {
+        let len = self.command_suggestions().len();
+        if len == 0 {
+            self.autocomplete_selected = 0;
+        } else {
+            self.autocomplete_selected = self.autocomplete_selected.min(len - 1);
+        }
+    }
+
+    fn move_autocomplete_up(&mut self) {
+        if self.command_suggestions().is_empty() {
+            return;
+        }
+
+        self.autocomplete_selected = self.autocomplete_selected.saturating_sub(1);
+    }
+
+    fn move_autocomplete_down(&mut self) {
+        let len = self.command_suggestions().len();
+        if len == 0 {
+            return;
+        }
+
+        self.autocomplete_selected = (self.autocomplete_selected + 1).min(len - 1);
+    }
+
+    fn accept_autocomplete(&mut self) {
+        let suggestions = self.command_suggestions();
+        if let Some(command) = suggestions.get(self.autocomplete_selected) {
+            self.input = command.name.to_owned();
+            self.autocomplete_selected = 0;
+        }
+    }
+
+    fn scroll_conversation_up(&mut self, amount: u16) {
+        if self.follow_conversation {
+            self.conversation_scroll = self.conversation_max_scroll;
+        }
+
+        self.conversation_scroll = self.conversation_scroll.saturating_sub(amount);
+        self.follow_conversation = false;
+    }
+
+    fn scroll_conversation_down(&mut self, amount: u16) {
+        self.conversation_scroll = self
+            .conversation_scroll
+            .saturating_add(amount)
+            .min(self.conversation_max_scroll);
+        self.follow_conversation = false;
+
+        if self.conversation_scroll >= self.conversation_max_scroll {
+            self.follow_conversation = true;
+        }
+    }
+
+    fn scroll_conversation_to_top(&mut self) {
+        self.conversation_scroll = 0;
+        self.follow_conversation = false;
+    }
+
+    fn scroll_conversation_to_bottom(&mut self) {
+        self.conversation_scroll = self.conversation_max_scroll;
+        self.follow_conversation = true;
+    }
+
+    fn effective_conversation_scroll(&self, line_count: usize, view_height: u16) -> u16 {
+        let max_scroll = max_conversation_scroll(line_count, view_height);
+
+        if self.follow_conversation {
+            max_scroll
+        } else {
+            self.conversation_scroll.min(max_scroll)
+        }
+    }
+
+    fn conversation_title(&self) -> String {
+        if self.follow_conversation {
+            "Conversation - following | wheel/PgUp/PgDn scroll | End follow".to_owned()
+        } else {
+            "Conversation - scrolled | wheel/PgUp/PgDn scroll | End follow".to_owned()
+        }
+    }
+
+    fn handle_ctrl_c(&mut self) {
+        let now = Instant::now();
+        let should_quit = self
+            .last_ctrl_c
+            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(2));
+
+        self.last_ctrl_c = Some(now);
+
+        if should_quit || !self.state.is_streaming {
+            self.bus.send(Event::QuitRequested);
+        } else {
+            self.bus.send(Event::StreamInterruptRequested);
+        }
+    }
+}
+
+fn conversation_view_height(area: Rect) -> u16 {
+    area.height.saturating_sub(2)
+}
+
+fn conversation_content_width(area: Rect) -> u16 {
+    area.width.saturating_sub(2).max(1)
+}
+
+fn max_conversation_scroll(line_count: usize, view_height: u16) -> u16 {
+    let line_count = line_count.min(u16::MAX as usize) as u16;
+    line_count.saturating_sub(view_height)
+}
+
+fn provider_models(
+    provider_id: &str,
+) -> &'static [crate::providers::catalog::ProviderModelDefinition] {
+    provider_definitions()
+        .iter()
+        .find(|provider| provider.id == provider_id)
+        .map(|provider| provider.models)
+        .unwrap_or_default()
+}
+
+fn role_style(role: &MessageRole) -> Style {
+    match role {
+        MessageRole::System => Style::default().fg(Color::DarkGray),
+        MessageRole::User => Style::default().fg(Color::LightBlue),
+        MessageRole::Assistant => Style::default().fg(Color::LightGreen),
+    }
+}
+
+fn wrap_plain_line(line: &str, width: u16, style: Style) -> Vec<Line<'static>> {
+    wrap_lines(
+        vec![Line::from(Span::styled(line.to_owned(), style))],
+        width,
+    )
+}
+
+fn wrap_lines(lines: Vec<Line<'static>>, width: u16) -> Vec<Line<'static>> {
+    let width = width.max(1) as usize;
+    let mut wrapped = Vec::new();
+
+    for line in lines {
+        let mut current = Vec::new();
+        let mut current_width = 0;
+        let mut emitted = false;
+
+        for span in line.spans {
+            let style = span.style;
+            let mut remaining = span.content.to_string();
+
+            while !remaining.is_empty() {
+                let available = width.saturating_sub(current_width).max(1);
+                let (piece, rest) = split_at_char_width(&remaining, available);
+
+                current_width += piece.chars().count();
+                current.push(Span::styled(piece, style));
+                remaining = rest;
+
+                if current_width >= width {
+                    wrapped.push(Line::from(std::mem::take(&mut current)));
+                    current_width = 0;
+                    emitted = true;
+                }
+            }
+        }
+
+        if !current.is_empty() || !emitted {
+            wrapped.push(Line::from(current));
+        }
+    }
+
+    wrapped
+}
+
+fn split_at_char_width(value: &str, max_chars: usize) -> (String, String) {
+    let split_byte = value
+        .char_indices()
+        .nth(max_chars)
+        .map(|(index, _)| index)
+        .unwrap_or(value.len());
+
+    (
+        value[..split_byte].to_owned(),
+        value[split_byte..].to_owned(),
+    )
+}
+
+fn markdown_lines(content: &str, width: u16) -> Vec<Line<'static>> {
+    let width = width.max(16) as usize;
+    let renderer = MarkdownRenderer::new(width);
+    let normalized = unwrap_outer_markdown_fence(content);
+    let blocks = renderer.parse(normalized.as_ref());
+    renderer.render(&blocks, &markdown_theme())
+}
+
+fn unwrap_outer_markdown_fence(content: &str) -> String {
+    let trimmed = content.trim();
+    let mut lines = trimmed.lines();
+    let Some(first_line) = lines.next() else {
+        return String::new();
+    };
+
+    if !is_markdown_fence_open(first_line) {
+        return content.to_owned();
+    }
+
+    let rest = lines.collect::<Vec<_>>();
+    let closing_index = rest
+        .iter()
+        .rposition(|line| line.trim() == "```" || line.trim() == "~~~");
+
+    match closing_index {
+        Some(index) => rest[..index].join("\n"),
+        None => rest.join("\n"),
+    }
+}
+
+fn is_markdown_fence_open(line: &str) -> bool {
+    let trimmed = line.trim();
+    let info = trimmed
+        .strip_prefix("```")
+        .or_else(|| trimmed.strip_prefix("~~~"))
+        .map(str::trim);
+
+    matches!(
+        info,
+        Some("") | Some("markdown") | Some("md") | Some("commonmark")
+    )
+}
+
+fn markdown_theme() -> ThemeConfig {
+    ThemeConfig::new()
+        .with_text_color(Color::LightGreen)
+        .with_muted_text_color(Color::DarkGray)
+        .with_primary_color(Color::Cyan)
+        .with_secondary_color(Color::LightBlue)
+        .with_accent_yellow(Color::Yellow)
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(area);
+
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(vertical[1])[1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markdown_renderer_strips_control_markers() {
+        let lines = markdown_lines(
+            "# Heading\n- **bold** and `code`\n```rust\nlet x = 1;\n```",
+            80,
+        );
+        let rendered = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(rendered[0], "Heading");
+        assert_eq!(rendered[1], "• bold and code");
+        assert!(rendered.iter().any(|line| line.contains("let x = 1;")));
+        assert!(!rendered.iter().any(|line| line.contains("```")));
+    }
+
+    #[test]
+    fn markdown_renderer_renders_tables_as_terminal_tables() {
+        let lines = markdown_lines(
+            "| Feature | Status |\n| --- | --- |\n| Tables | Fixed |",
+            80,
+        );
+        let rendered = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+
+        assert!(rendered.iter().any(|line| line.contains("Feature")));
+        assert!(rendered.iter().any(|line| line.contains("Tables")));
+        assert!(!rendered.iter().any(|line| line.contains("| --- |")));
+    }
+
+    #[test]
+    fn markdown_renderer_unwraps_outer_markdown_fence() {
+        let lines = markdown_lines(
+            "```markdown\n# Wrapped\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n```",
+            80,
+        );
+        let rendered = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(rendered[0], "Wrapped");
+        assert!(rendered.iter().any(|line| line.contains("A")));
+        assert!(!rendered.iter().any(|line| line.contains("markdown")));
+        assert!(!rendered.iter().any(|line| line.contains("```")));
+    }
+
+    #[test]
+    fn wrap_lines_counts_visual_rows() {
+        let lines = vec![Line::from(Span::raw("abcdefghijkl"))];
+        let wrapped = wrap_lines(lines, 5);
+        let rendered = wrapped
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(rendered, vec!["abcde", "fghij", "kl"]);
+    }
+}
