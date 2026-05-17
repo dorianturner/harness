@@ -1,3 +1,5 @@
+use crate::core::state::ConversationItem;
+
 #[derive(Clone)]
 pub enum Event {
     UserPromptSubmitted {
@@ -13,6 +15,20 @@ pub enum Event {
     },
     ModelStreamInterrupted,
     StreamInterruptRequested,
+    ConversationCleared,
+    ConversationLoaded {
+        name: String,
+        items: Vec<ConversationItem>,
+    },
+    ConversationSaved {
+        name: String,
+    },
+    ConversationDeleted {
+        name: String,
+    },
+    ConversationPersistenceFailed {
+        error: String,
+    },
     UsageUpdated {
         input_tokens: usize,
         output_tokens: usize,

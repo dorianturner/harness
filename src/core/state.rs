@@ -1,7 +1,7 @@
 use crate::core::events::Event;
 use crate::core::model::MessageRole;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct ConversationItem {
     pub role: MessageRole,
     pub content: String,
@@ -72,6 +72,29 @@ impl AppState {
                 self.current_response.clear();
                 self.is_streaming = false;
                 self.status_message = Some("stream interrupted".to_owned());
+            }
+            Event::ConversationCleared => {
+                self.conversation.clear();
+                self.current_response.clear();
+                self.input_tokens = 0;
+                self.output_tokens = 0;
+                self.status_message = Some("conversation cleared".to_owned());
+            }
+            Event::ConversationLoaded { items, name } => {
+                self.conversation = items.clone();
+                self.current_response.clear();
+                self.input_tokens = 0;
+                self.output_tokens = 0;
+                self.status_message = Some(format!("loaded conversation: {name}"));
+            }
+            Event::ConversationSaved { name } => {
+                self.status_message = Some(format!("saved conversation: {name}"));
+            }
+            Event::ConversationDeleted { name } => {
+                self.status_message = Some(format!("deleted conversation: {name}"));
+            }
+            Event::ConversationPersistenceFailed { error } => {
+                self.status_message = Some(format!("conversation persistence error: {error}"));
             }
             Event::UsageUpdated {
                 input_tokens,

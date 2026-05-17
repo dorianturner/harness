@@ -14,7 +14,7 @@ pub struct ModelMessage {
     pub content: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub enum MessageRole {
     System,
     User,

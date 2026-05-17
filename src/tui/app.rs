@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ratatui::{
     Frame,
@@ -13,6 +13,10 @@ use crate::core::commands::command_definitions;
 use crate::core::events::Event;
 use crate::core::model::MessageRole;
 use crate::core::state::AppState;
+use crate::infra::conversation_store::{
+    delete_conversation, list_conversations, load_conversation as load_saved_conversation,
+    save_conversation,
+};
 use crate::infra::event_bus::EventBus;
 use crate::providers::catalog::{ProviderDefinition, provider_definitions};
 use crate::tui::input::InputEvent;
@@ -28,6 +32,7 @@ pub struct TuiApp {
     conversation_max_scroll: u16,
     follow_conversation: bool,
     last_ctrl_c: Option<Instant>,
+    conversation_name: String,
 }
 
 enum Panel {
@@ -42,6 +47,14 @@ enum Panel {
     ProviderModel {
         provider_id: String,
         api_key: String,
+        selected: usize,
+    },
+    LoadMenu {
+        names: Vec<String>,
+        selected: usize,
+    },
+    DeleteMenu {
+        names: Vec<String>,
         selected: usize,
     },
 }
@@ -59,6 +72,7 @@ impl TuiApp {
             conversation_max_scroll: 0,
             follow_conversation: true,
             last_ctrl_c: None,
+            conversation_name: default_conversation_name(),
         }
     }
 
@@ -75,12 +89,16 @@ impl TuiApp {
             | Event::ModelTokenReceived { .. }
             | Event::ModelStreamFinished
             | Event::ModelStreamFailed { .. }
+            | Event::ConversationCleared
+            | Event::ConversationLoaded { .. }
                 if self.follow_conversation =>
             {
                 self.scroll_conversation_to_bottom();
             }
             _ => {}
         }
+
+        self.handle_conversation_persistence(event);
     }
 
     pub fn handle_input(&mut self, input: InputEvent) {
@@ -104,6 +122,11 @@ impl TuiApp {
             InputEvent::Submit => {
                 let text = self.input.trim().to_owned();
                 if !text.is_empty() && !self.state.is_streaming {
+                    if self.should_accept_autocomplete_on_submit() {
+                        self.accept_autocomplete();
+                        return;
+                    }
+
                     self.input.clear();
                     self.submit_prompt_or_command(text);
                 }
@@ -201,14 +224,37 @@ impl TuiApp {
     }
 
     fn submit_prompt_or_command(&mut self, text: String) {
-        match text.as_str() {
+        let mut parts = text.split_whitespace();
+        let command = parts.next().unwrap_or_default();
+        let argument = parts.collect::<Vec<_>>().join(" ");
+
+        match command {
             "/help" => {
                 self.panel = Some(Panel::Help);
             }
             "/provider" => {
                 self.panel = Some(Panel::ProviderMenu { selected: 0 });
             }
-            _ if text.starts_with('/') => {
+            "/new" => {
+                self.conversation_name = default_conversation_name();
+                self.bus.send(Event::ConversationCleared);
+                self.scroll_conversation_to_bottom();
+            }
+            "/load" => {
+                if argument.is_empty() {
+                    self.open_load_menu();
+                } else {
+                    self.load_named_conversation(argument);
+                }
+            }
+            "/delete" => {
+                if argument.is_empty() {
+                    self.open_delete_menu();
+                } else {
+                    self.delete_named_conversation(argument);
+                }
+            }
+            _ if command.starts_with('/') => {
                 self.bus.send(Event::ProviderConfigurationFailed {
                     error: format!("unknown command: {text}"),
                 });
@@ -237,6 +283,10 @@ impl TuiApp {
             InputEvent::Up => {
                 if let Some(Panel::ProviderMenu { selected }) = &mut self.panel {
                     *selected = selected.saturating_sub(1);
+                } else if let Some(Panel::LoadMenu { selected, .. }) = &mut self.panel {
+                    *selected = selected.saturating_sub(1);
+                } else if let Some(Panel::DeleteMenu { selected, .. }) = &mut self.panel {
+                    *selected = selected.saturating_sub(1);
                 } else if let Some(Panel::ProviderModel {
                     provider_id,
                     selected,
@@ -250,6 +300,12 @@ impl TuiApp {
             InputEvent::Down => {
                 if let Some(Panel::ProviderMenu { selected }) = &mut self.panel {
                     let last = provider_definitions().len().saturating_sub(1);
+                    *selected = (*selected + 1).min(last);
+                } else if let Some(Panel::LoadMenu { names, selected }) = &mut self.panel {
+                    let last = names.len().saturating_sub(1);
+                    *selected = (*selected + 1).min(last);
+                } else if let Some(Panel::DeleteMenu { names, selected }) = &mut self.panel {
+                    let last = names.len().saturating_sub(1);
                     *selected = (*selected + 1).min(last);
                 } else if let Some(Panel::ProviderModel {
                     provider_id,
@@ -278,6 +334,20 @@ impl TuiApp {
                 Some(Panel::ProviderApiKey { input, .. }) => {
                     input.push(character);
                 }
+                Some(Panel::LoadMenu { names, selected }) if character.is_ascii_digit() => {
+                    if let Some(index) = character.to_digit(10).map(|digit| digit as usize) {
+                        if index > 0 && index <= names.len() {
+                            *selected = index - 1;
+                        }
+                    }
+                }
+                Some(Panel::DeleteMenu { names, selected }) if character.is_ascii_digit() => {
+                    if let Some(index) = character.to_digit(10).map(|digit| digit as usize) {
+                        if index > 0 && index <= names.len() {
+                            *selected = index - 1;
+                        }
+                    }
+                }
                 Some(Panel::ProviderModel {
                     provider_id,
                     selected,
@@ -293,6 +363,16 @@ impl TuiApp {
             },
             InputEvent::Submit => match self.panel.take() {
                 Some(Panel::Help) => {}
+                Some(Panel::LoadMenu { names, selected }) => {
+                    if let Some(name) = names.get(selected) {
+                        self.load_named_conversation(name.clone());
+                    }
+                }
+                Some(Panel::DeleteMenu { names, selected }) => {
+                    if let Some(name) = names.get(selected) {
+                        self.delete_named_conversation(name.clone());
+                    }
+                }
                 Some(Panel::ProviderMenu { selected }) => {
                     if let Some(provider) = provider_definitions().get(selected) {
                         self.start_provider_configuration(provider);
@@ -381,6 +461,8 @@ impl TuiApp {
                 selected,
                 ..
             } => self.provider_model_lines(provider_id, *selected),
+            Panel::LoadMenu { names, selected } => self.load_menu_lines(names, *selected),
+            Panel::DeleteMenu { names, selected } => self.delete_menu_lines(names, *selected),
         };
 
         let paragraph = Paragraph::new(lines)
@@ -489,6 +571,161 @@ impl TuiApp {
         lines
     }
 
+    fn load_menu_lines(&self, names: &[String], selected: usize) -> Vec<Line<'static>> {
+        let mut lines = vec![
+            Line::from("Load conversation:"),
+            Line::from(""),
+            Line::from("Use Up/Down or number keys, then Enter."),
+            Line::from(""),
+        ];
+
+        if names.is_empty() {
+            lines.push(Line::from("No saved conversations found."));
+        } else {
+            for (index, name) in names.iter().enumerate() {
+                let marker = if index == selected { ">" } else { " " };
+                lines.push(Line::from(vec![Span::styled(
+                    format!("{marker} {}. {name}", index + 1),
+                    Style::default()
+                        .fg(if index == selected {
+                            Color::Yellow
+                        } else {
+                            Color::Cyan
+                        })
+                        .add_modifier(Modifier::BOLD),
+                )]));
+            }
+        }
+
+        lines.push(Line::from(""));
+        lines.push(Line::from("Enter loads | Esc cancels | Ctrl-C quits"));
+        lines
+    }
+
+    fn delete_menu_lines(&self, names: &[String], selected: usize) -> Vec<Line<'static>> {
+        let mut lines = vec![
+            Line::from("Delete conversation:"),
+            Line::from(""),
+            Line::from("Use Up/Down or number keys, then Enter."),
+            Line::from(""),
+        ];
+
+        if names.is_empty() {
+            lines.push(Line::from("No saved conversations found."));
+        } else {
+            for (index, name) in names.iter().enumerate() {
+                let marker = if index == selected { ">" } else { " " };
+                lines.push(Line::from(vec![Span::styled(
+                    format!("{marker} {}. {name}", index + 1),
+                    Style::default()
+                        .fg(if index == selected {
+                            Color::Yellow
+                        } else {
+                            Color::Red
+                        })
+                        .add_modifier(Modifier::BOLD),
+                )]));
+            }
+        }
+
+        lines.push(Line::from(""));
+        lines.push(Line::from("Enter deletes | Esc cancels | Ctrl-C quits"));
+        lines
+    }
+
+    fn open_load_menu(&mut self) {
+        match list_conversations() {
+            Ok(names) => {
+                self.panel = Some(Panel::LoadMenu { names, selected: 0 });
+            }
+            Err(error) => {
+                self.bus.send(Event::ConversationPersistenceFailed {
+                    error: error.to_string(),
+                });
+            }
+        }
+    }
+
+    fn open_delete_menu(&mut self) {
+        match list_conversations() {
+            Ok(names) => {
+                self.panel = Some(Panel::DeleteMenu { names, selected: 0 });
+            }
+            Err(error) => {
+                self.bus.send(Event::ConversationPersistenceFailed {
+                    error: error.to_string(),
+                });
+            }
+        }
+    }
+
+    fn load_named_conversation(&mut self, name: String) {
+        match load_saved_conversation(&name) {
+            Ok(items) => {
+                self.bus.send(Event::ConversationLoaded { name, items });
+                self.scroll_conversation_to_bottom();
+            }
+            Err(error) => {
+                self.bus.send(Event::ConversationPersistenceFailed {
+                    error: error.to_string(),
+                });
+            }
+        }
+    }
+
+    fn delete_named_conversation(&mut self, name: String) {
+        match delete_conversation(&name) {
+            Ok(()) => {
+                let deleted_current = name == self.conversation_name;
+                self.bus.send(Event::ConversationDeleted { name });
+                if deleted_current {
+                    self.conversation_name = default_conversation_name();
+                    self.bus.send(Event::ConversationCleared);
+                }
+            }
+            Err(error) => {
+                self.bus.send(Event::ConversationPersistenceFailed {
+                    error: error.to_string(),
+                });
+            }
+        }
+    }
+
+    fn autosave_current_conversation(&mut self) {
+        if self.state.conversation.is_empty() && self.state.current_response.is_empty() {
+            return;
+        }
+
+        match save_conversation(&self.conversation_name, &self.state.conversation) {
+            Ok(()) => {
+                self.bus.send(Event::ConversationSaved {
+                    name: self.conversation_name.clone(),
+                });
+            }
+            Err(error) => {
+                self.bus.send(Event::ConversationPersistenceFailed {
+                    error: error.to_string(),
+                });
+            }
+        }
+    }
+
+    fn handle_conversation_persistence(&mut self, event: &Event) {
+        match event {
+            Event::ConversationLoaded { name, .. } => {
+                self.conversation_name = name.clone();
+            }
+            Event::UserPromptSubmitted { .. }
+            | Event::ModelStreamFinished
+            | Event::ModelStreamFailed { .. }
+            | Event::ModelStreamInterrupted
+            | Event::ConversationCleared => {
+                self.autosave_current_conversation();
+            }
+            _ => {}
+        }
+    }
+
     fn conversation_lines(&self, width: u16) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
 
@@ -534,7 +771,7 @@ impl TuiApp {
             "idle"
         };
 
-        Line::from(vec![
+        let mut spans = vec![
             Span::styled(stream_status, Style::default().fg(Color::Green)),
             Span::raw(" | provider: "),
             Span::styled(
@@ -552,11 +789,21 @@ impl TuiApp {
                 Style::default().fg(Color::Cyan),
             ),
             Span::raw(format!(
-                " | in: {} out: {} | ",
-                self.state.input_tokens, self.state.output_tokens
+                " | session: {} | in: {} out: {} | ",
+                self.conversation_name, self.state.input_tokens, self.state.output_tokens
             )),
             Span::styled("/help", Style::default().fg(Color::Yellow)),
-        ])
+        ];
+
+        if let Some(message) = &self.state.status_message {
+            spans.push(Span::raw(" | "));
+            spans.push(Span::styled(
+                message.clone(),
+                Style::default().fg(Color::LightBlue),
+            ));
+        }
+
+        Line::from(spans)
     }
 
     fn input_line(&self) -> Line<'static> {
@@ -668,6 +915,16 @@ impl TuiApp {
         }
     }
 
+    fn should_accept_autocomplete_on_submit(&self) -> bool {
+        if !self.input.starts_with('/') {
+            return false;
+        }
+
+        self.command_suggestions()
+            .get(self.autocomplete_selected)
+            .is_some_and(|command| command.name != self.input)
+    }
+
     fn scroll_conversation_up(&mut self, amount: u16) {
         if self.follow_conversation {
             self.conversation_scroll = self.conversation_max_scroll;
@@ -754,6 +1011,15 @@ fn provider_models(
         .find(|provider| provider.id == provider_id)
         .map(|provider| provider.models)
         .unwrap_or_default()
+}
+
+fn default_conversation_name() -> String {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default();
+
+    format!("started-{seconds}")
 }
 
 fn role_style(role: &MessageRole) -> Style {

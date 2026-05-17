@@ -14,5 +14,17 @@ pub fn command_definitions() -> &'static [CommandDefinition] {
             name: "/provider",
             description: "Choose a model provider and enter any required credentials.",
         },
+        CommandDefinition {
+            name: "/new",
+            description: "Start a fresh conversation.",
+        },
+        CommandDefinition {
+            name: "/load",
+            description: "Load a saved local conversation.",
+        },
+        CommandDefinition {
+            name: "/delete",
+            description: "Delete an old saved conversation.",
+        },
     ]
 }
