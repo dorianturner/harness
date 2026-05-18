@@ -51,6 +51,7 @@ pub enum Event {
     ToolRunRequested {
         command: String,
     },
+    ToolInterruptRequested,
     ToolRunStarted {
         command: String,
     },
@@ -64,5 +65,6 @@ pub enum Event {
         command: String,
         error: String,
     },
+    ToolRunInterrupted,
     QuitRequested,
 }

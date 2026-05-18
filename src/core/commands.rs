@@ -34,5 +34,13 @@ pub fn command_definitions() -> &'static [CommandDefinition] {
             name: "/run",
             description: "Run a shell command inside nix develop.",
         },
+        CommandDefinition {
+            name: "/skills",
+            description: "List callable Markdown skills.",
+        },
+        CommandDefinition {
+            name: "/skill",
+            description: "Call a Markdown skill for a prompt.",
+        },
     ]
 }

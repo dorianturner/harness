@@ -3,16 +3,19 @@ use std::sync::Arc;
 use futures::StreamExt;
 use tokio::task::JoinHandle;
 
+use crate::core::context::ContextEngine;
 use crate::core::events::Event;
-use crate::core::model::{MessageRole, ModelEvent, ModelMessage, ModelProvider, ModelRequest};
+use crate::core::model::{ModelEvent, ModelProvider};
 use crate::infra::event_bus::EventBus;
 use crate::infra::provider_store::save_provider_settings;
 use crate::providers::catalog::{ProviderSettings, build_provider};
+use crate::tools::nix_shell::NixShellRunner;
 
 pub async fn run(bus: EventBus, provider: Arc<dyn ModelProvider>) {
     let mut events = bus.subscribe();
     let mut provider = provider;
     let mut active_stream: Option<JoinHandle<()>> = None;
+    let mut active_tool: Option<JoinHandle<()>> = None;
 
     while let Ok(event) = events.recv().await {
         match event {
@@ -77,8 +80,31 @@ pub async fn run(bus: EventBus, provider: Arc<dyn ModelProvider>) {
                     }
                 }
             }
+            Event::ToolRunRequested { command } => {
+                if active_tool.as_ref().is_some_and(|task| !task.is_finished()) {
+                    bus.send(Event::ToolRunFailed {
+                        command,
+                        error: "another tool command is already running".to_owned(),
+                    });
+                    continue;
+                }
+
+                let bus = bus.clone();
+                active_tool = Some(tokio::spawn(async move {
+                    handle_tool_run(&bus, command).await;
+                }));
+            }
+            Event::ToolInterruptRequested => {
+                if let Some(task) = active_tool.take() {
+                    task.abort();
+                    bus.send(Event::ToolRunInterrupted);
+                }
+            }
             Event::QuitRequested => {
                 if let Some(task) = active_stream.take() {
+                    task.abort();
+                }
+                if let Some(task) = active_tool.take() {
                     task.abort();
                 }
                 break;
@@ -92,21 +118,22 @@ pub async fn run(bus: EventBus, provider: Arc<dyn ModelProvider>) {
         {
             active_stream = None;
         }
+
+        if active_tool.as_ref().is_some_and(|task| task.is_finished()) {
+            active_tool = None;
+        }
     }
 }
 
 async fn handle_prompt(bus: &EventBus, provider: Arc<dyn ModelProvider>, text: String) {
-    let request = ModelRequest {
-        messages: vec![
-            ModelMessage {
-                role: MessageRole::System,
-                content: "You are a transparent coding assistant.".to_owned(),
-            },
-            ModelMessage {
-                role: MessageRole::User,
-                content: text,
-            },
-        ],
+    let request = match ContextEngine::default().build_request(text) {
+        Ok(request) => request,
+        Err(error) => {
+            bus.send(Event::ModelStreamFailed {
+                error: error.to_string(),
+            });
+            return;
+        }
     };
 
     bus.send(Event::ModelStreamStarted);
@@ -141,4 +168,27 @@ async fn handle_prompt(bus: &EventBus, provider: Arc<dyn ModelProvider>, text: S
     }
 
     bus.send(Event::ModelStreamFinished);
+}
+
+async fn handle_tool_run(bus: &EventBus, command: String) {
+    bus.send(Event::ToolRunStarted {
+        command: command.clone(),
+    });
+
+    match NixShellRunner::default().run(&command).await {
+        Ok(output) => {
+            bus.send(Event::ToolRunFinished {
+                command,
+                exit_code: output.exit_code,
+                stdout: output.stdout,
+                stderr: output.stderr,
+            });
+        }
+        Err(error) => {
+            bus.send(Event::ToolRunFailed {
+                command,
+                error: error.to_string(),
+            });
+        }
+    }
 }

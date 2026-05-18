@@ -17,6 +17,7 @@ pub struct AppState {
     pub provider_id: String,
     pub provider_model: Option<String>,
     pub status_message: Option<String>,
+    pub is_tool_running: bool,
     pub should_quit: bool,
 }
 
@@ -117,10 +118,63 @@ impl AppState {
             Event::ProviderConfigurationFailed { error } => {
                 self.status_message = Some(format!("provider error: {error}"));
             }
+            Event::CommandFailed { error } => {
+                self.status_message = Some(format!("command error: {error}"));
+            }
+            Event::ToolRunRequested { command } => {
+                self.status_message = Some(format!("tool queued: {command}"));
+            }
+            Event::ToolRunStarted { command } => {
+                self.is_tool_running = true;
+                self.status_message = Some(format!("running in nix shell: {command}"));
+            }
+            Event::ToolInterruptRequested => {}
+            Event::ToolRunFinished {
+                command,
+                exit_code,
+                stdout,
+                stderr,
+            } => {
+                self.conversation.push(ConversationItem {
+                    role: MessageRole::System,
+                    content: format_tool_result(command, *exit_code, stdout, stderr),
+                });
+                self.is_tool_running = false;
+                self.status_message = Some(format!(
+                    "tool finished with exit {}",
+                    exit_code
+                        .map(|code| code.to_string())
+                        .unwrap_or_else(|| "unknown".to_owned())
+                ));
+            }
+            Event::ToolRunFailed { command, error } => {
+                self.conversation.push(ConversationItem {
+                    role: MessageRole::System,
+                    content: format!(
+                        "Tool failed while running `{command}`:\n\n```text\n{error}\n```"
+                    ),
+                });
+                self.is_tool_running = false;
+                self.status_message = Some(format!("tool failed: {error}"));
+            }
+            Event::ToolRunInterrupted => {
+                self.is_tool_running = false;
+                self.status_message = Some("tool interrupted".to_owned());
+            }
             Event::QuitRequested => {
                 self.should_quit = true;
             }
             Event::StreamInterruptRequested => {}
         }
     }
+}
+
+fn format_tool_result(command: &str, exit_code: Option<i32>, stdout: &str, stderr: &str) -> String {
+    let exit = exit_code
+        .map(|code| code.to_string())
+        .unwrap_or_else(|| "unknown".to_owned());
+
+    format!(
+        "Command finished in nix develop.\n\nCommand: `{command}`\nExit: `{exit}`\n\nstdout:\n```text\n{stdout}\n```\n\nstderr:\n```text\n{stderr}\n```"
+    )
 }

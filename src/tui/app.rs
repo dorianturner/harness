@@ -10,6 +10,7 @@ use ratatui::{
 use ratatui_markdown::{markdown::MarkdownRenderer, theme::ThemeConfig};
 
 use crate::core::commands::command_definitions;
+use crate::core::context::{SkillSummary, default_skill_library};
 use crate::core::events::Event;
 use crate::core::model::MessageRole;
 use crate::core::state::AppState;
@@ -60,6 +61,9 @@ enum Panel {
         names: Vec<String>,
         selected: usize,
     },
+    Skills {
+        skills: Vec<SkillSummary>,
+    },
 }
 
 impl TuiApp {
@@ -97,6 +101,8 @@ impl TuiApp {
             | Event::ModelStreamFailed { .. }
             | Event::ConversationCleared
             | Event::ConversationLoaded { .. }
+            | Event::ToolRunFinished { .. }
+            | Event::ToolRunFailed { .. }
                 if self.follow_conversation =>
             {
                 self.scroll_conversation_to_bottom();
@@ -129,7 +135,7 @@ impl TuiApp {
             }
             InputEvent::Submit => {
                 let text = self.input.trim().to_owned();
-                if !text.is_empty() && !self.state.is_streaming {
+                if !text.is_empty() && !self.state.is_streaming && !self.state.is_tool_running {
                     if self.should_accept_autocomplete_on_submit() {
                         self.accept_autocomplete();
                         return;
@@ -282,6 +288,21 @@ impl TuiApp {
                     });
                 }
             }
+            "/run" => {
+                if argument.is_empty() {
+                    self.bus.send(Event::CommandFailed {
+                        error: "usage: /run <shell command>".to_owned(),
+                    });
+                } else {
+                    self.bus.send(Event::ToolRunRequested { command: argument });
+                }
+            }
+            "/skills" => {
+                self.open_skills_panel();
+            }
+            "/skill" => {
+                self.submit_skill_prompt(argument);
+            }
             _ if command.starts_with('/') => {
                 self.bus.send(Event::CommandFailed {
                     error: format!("unknown command: {text}"),
@@ -391,6 +412,7 @@ impl TuiApp {
             },
             InputEvent::Submit => match self.panel.take() {
                 Some(Panel::Help) => {}
+                Some(Panel::Skills { .. }) => {}
                 Some(Panel::LoadMenu { names, selected }) => {
                     if let Some(name) = names.get(selected) {
                         self.load_named_conversation(name.clone());
@@ -491,6 +513,7 @@ impl TuiApp {
             } => self.provider_model_lines(provider_id, *selected),
             Panel::LoadMenu { names, selected } => self.load_menu_lines(names, *selected),
             Panel::DeleteMenu { names, selected } => self.delete_menu_lines(names, *selected),
+            Panel::Skills { skills } => self.skills_lines(skills),
         };
 
         let paragraph = Paragraph::new(lines)
@@ -661,6 +684,39 @@ impl TuiApp {
         lines
     }
 
+    fn skills_lines(&self, skills: &[SkillSummary]) -> Vec<Line<'static>> {
+        let mut lines = vec![
+            Line::from(vec![Span::styled(
+                "Callable Markdown skills",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )]),
+            Line::from(""),
+        ];
+
+        if skills.is_empty() {
+            lines.push(Line::from("No skills found in ./skills."));
+        } else {
+            for skill in skills {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("${}", skill.name),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(format!("  {}", skill.description)),
+                ]));
+            }
+        }
+
+        lines.push(Line::from(""));
+        lines.push(Line::from("Use $name in a prompt, or /skill name prompt"));
+        lines.push(Line::from("Enter or Esc closes | Ctrl-C quits"));
+        lines
+    }
+
     fn open_load_menu(&mut self) {
         match list_conversations() {
             Ok(names) => {
@@ -685,6 +741,41 @@ impl TuiApp {
                 });
             }
         }
+    }
+
+    fn open_skills_panel(&mut self) {
+        match default_skill_library().list() {
+            Ok(skills) => {
+                self.panel = Some(Panel::Skills { skills });
+            }
+            Err(error) => {
+                self.bus.send(Event::CommandFailed {
+                    error: error.to_string(),
+                });
+            }
+        }
+    }
+
+    fn submit_skill_prompt(&mut self, argument: String) {
+        let mut parts = argument.split_whitespace();
+        let Some(skill_name) = parts.next() else {
+            self.bus.send(Event::CommandFailed {
+                error: "usage: /skill <name> <prompt>".to_owned(),
+            });
+            return;
+        };
+
+        let prompt = parts.collect::<Vec<_>>().join(" ");
+        if prompt.is_empty() {
+            self.bus.send(Event::CommandFailed {
+                error: "usage: /skill <name> <prompt>".to_owned(),
+            });
+            return;
+        }
+
+        self.bus.send(Event::UserPromptSubmitted {
+            text: format!("${skill_name}\n\n{prompt}"),
+        });
     }
 
     fn load_named_conversation(&mut self, name: String) {
@@ -747,7 +838,9 @@ impl TuiApp {
             | Event::ModelStreamFinished
             | Event::ModelStreamFailed { .. }
             | Event::ModelStreamInterrupted
-            | Event::ConversationCleared => {
+            | Event::ConversationCleared
+            | Event::ToolRunFinished { .. }
+            | Event::ToolRunFailed { .. } => {
                 self.autosave_current_conversation();
             }
             _ => {}
@@ -793,7 +886,9 @@ impl TuiApp {
     }
 
     fn status_line(&self) -> Line<'static> {
-        let stream_status = if self.state.is_streaming {
+        let stream_status = if self.state.is_tool_running {
+            "tool"
+        } else if self.state.is_streaming {
             "streaming"
         } else {
             "idle"
@@ -1065,10 +1160,12 @@ impl TuiApp {
 
         self.last_ctrl_c = Some(now);
 
-        if should_quit || !self.state.is_streaming {
+        if should_quit || (!self.state.is_streaming && !self.state.is_tool_running) {
             self.bus.send(Event::QuitRequested);
-        } else {
+        } else if self.state.is_streaming {
             self.bus.send(Event::StreamInterruptRequested);
+        } else {
+            self.bus.send(Event::ToolInterruptRequested);
         }
     }
 }

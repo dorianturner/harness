@@ -9,6 +9,7 @@ use crate::providers::catalog::{ProviderSettings, build_provider};
 mod core;
 mod infra;
 mod providers;
+mod tools;
 mod tui;
 
 #[tokio::main]
