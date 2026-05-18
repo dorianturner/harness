@@ -131,47 +131,60 @@ pub struct SkillSummary {
 
 #[derive(Clone, Debug)]
 pub struct SkillLibrary {
-    root: PathBuf,
+    roots: Vec<PathBuf>,
 }
 
 impl Default for SkillLibrary {
     fn default() -> Self {
-        Self {
-            root: PathBuf::from("skills"),
+        let mut roots = vec![PathBuf::from("skills")];
+
+        if let Some(path) = std::env::var_os("HARNESS_SKILLS_DIR") {
+            let path = PathBuf::from(path);
+            if !roots.contains(&path) {
+                roots.push(path);
+            }
         }
+
+        Self { roots }
     }
 }
 
 impl SkillLibrary {
     #[cfg(test)]
     fn from_dir(root: PathBuf) -> Self {
-        Self { root }
+        Self { roots: vec![root] }
     }
 
     pub fn list(&self) -> Result<Vec<SkillSummary>> {
-        if !self.root.exists() {
-            return Ok(Vec::new());
+        let mut skills = Vec::new();
+
+        for root in &self.roots {
+            if !root.exists() {
+                continue;
+            }
+
+            skills.extend(
+                fs::read_dir(root)
+                    .with_context(|| format!("failed to read skills directory {}", root.display()))?
+                    .filter_map(|entry| {
+                        let entry = entry.ok()?;
+                        let path = entry.path();
+                        if path.extension()?.to_str()? != "md" {
+                            return None;
+                        }
+
+                        let name = path.file_stem()?.to_str()?.to_owned();
+                        let content = fs::read_to_string(&path).ok()?;
+                        Some(SkillSummary {
+                            name,
+                            description: skill_description(&content),
+                        })
+                    }),
+            );
         }
 
-        let mut skills = fs::read_dir(&self.root)
-            .with_context(|| format!("failed to read skills directory {}", self.root.display()))?
-            .filter_map(|entry| {
-                let entry = entry.ok()?;
-                let path = entry.path();
-                if path.extension()?.to_str()? != "md" {
-                    return None;
-                }
-
-                let name = path.file_stem()?.to_str()?.to_owned();
-                let content = fs::read_to_string(&path).ok()?;
-                Some(SkillSummary {
-                    name,
-                    description: skill_description(&content),
-                })
-            })
-            .collect::<Vec<_>>();
-
         skills.sort_by(|left, right| left.name.cmp(&right.name));
+        skills.dedup_by(|left, right| left.name == right.name);
         Ok(skills)
     }
 
@@ -184,7 +197,12 @@ impl SkillLibrary {
 
     fn load(&self, name: &str) -> Result<Skill> {
         validate_skill_name(name)?;
-        let path = self.root.join(format!("{name}.md"));
+        let path = self
+            .roots
+            .iter()
+            .map(|root| root.join(format!("{name}.md")))
+            .find(|path| path.exists())
+            .ok_or_else(|| anyhow!("skill ${name} was not found"))?;
         let content = fs::read_to_string(&path)
             .with_context(|| format!("failed to load skill ${name} from {}", path.display()))?;
 
