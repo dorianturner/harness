@@ -1,5 +1,7 @@
+use crate::core::context::PromptSettings;
 use crate::core::events::Event;
 use crate::core::model::MessageRole;
+use crate::infra::prompt_store::load_prompt_settings;
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct ConversationItem {
@@ -16,6 +18,7 @@ pub struct AppState {
     pub output_tokens: usize,
     pub provider_id: String,
     pub provider_model: Option<String>,
+    pub prompt_settings: PromptSettings,
     pub status_message: Option<String>,
     pub is_tool_running: bool,
     pub should_quit: bool,
@@ -26,6 +29,7 @@ impl AppState {
         Self {
             provider_id,
             provider_model,
+            prompt_settings: load_prompt_settings().unwrap_or_default(),
             ..Self::default()
         }
     }
@@ -120,6 +124,22 @@ impl AppState {
             }
             Event::CommandFailed { error } => {
                 self.status_message = Some(format!("command error: {error}"));
+            }
+            Event::PromptSettingsUpdated { settings } => {
+                self.prompt_settings = settings.clone();
+                self.status_message = Some(format!(
+                    "options: caveman {}, dsl {}, girlfriend {}",
+                    if settings.caveman_mode { "on" } else { "off" },
+                    if settings.dsl_mode { "on" } else { "off" },
+                    if settings.girlfriend_mode {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                ));
+            }
+            Event::PromptSettingsFailed { error } => {
+                self.status_message = Some(format!("prompt settings error: {error}"));
             }
             Event::ToolRunRequested { command } => {
                 self.status_message = Some(format!("tool queued: {command}"));

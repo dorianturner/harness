@@ -42,5 +42,9 @@ pub fn command_definitions() -> &'static [CommandDefinition] {
             name: "/skill",
             description: "Call a Markdown skill for a prompt.",
         },
+        CommandDefinition {
+            name: "/options",
+            description: "Toggle system prompt modes.",
+        },
     ]
 }

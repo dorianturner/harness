@@ -1,3 +1,4 @@
+use crate::core::context::PromptSettings;
 use crate::core::state::ConversationItem;
 
 #[derive(Clone)]
@@ -46,6 +47,12 @@ pub enum Event {
         error: String,
     },
     CommandFailed {
+        error: String,
+    },
+    PromptSettingsUpdated {
+        settings: PromptSettings,
+    },
+    PromptSettingsFailed {
         error: String,
     },
     ToolRunRequested {

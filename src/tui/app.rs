@@ -10,7 +10,7 @@ use ratatui::{
 use ratatui_markdown::{markdown::MarkdownRenderer, theme::ThemeConfig};
 
 use crate::core::commands::command_definitions;
-use crate::core::context::{SkillSummary, default_skill_library};
+use crate::core::context::{PromptSettings, SkillSummary, default_skill_library};
 use crate::core::events::Event;
 use crate::core::model::MessageRole;
 use crate::core::state::AppState;
@@ -19,6 +19,7 @@ use crate::infra::conversation_store::{
     save_conversation,
 };
 use crate::infra::event_bus::EventBus;
+use crate::infra::prompt_store::save_prompt_settings;
 use crate::providers::catalog::{ProviderDefinition, provider_definitions};
 use crate::tui::input::InputEvent;
 
@@ -63,6 +64,9 @@ enum Panel {
     },
     Skills {
         skills: Vec<SkillSummary>,
+    },
+    Options {
+        selected: usize,
     },
 }
 
@@ -303,6 +307,9 @@ impl TuiApp {
             "/skill" => {
                 self.submit_skill_prompt(argument);
             }
+            "/options" => {
+                self.handle_options_command(argument);
+            }
             _ if command.starts_with('/') => {
                 self.bus.send(Event::CommandFailed {
                     error: format!("unknown command: {text}"),
@@ -336,6 +343,8 @@ impl TuiApp {
                     *selected = selected.saturating_sub(1);
                 } else if let Some(Panel::DeleteMenu { selected, .. }) = &mut self.panel {
                     *selected = selected.saturating_sub(1);
+                } else if let Some(Panel::Options { selected }) = &mut self.panel {
+                    *selected = selected.saturating_sub(1);
                 } else if let Some(Panel::ProviderModel {
                     provider_id,
                     selected,
@@ -356,6 +365,8 @@ impl TuiApp {
                 } else if let Some(Panel::DeleteMenu { names, selected }) = &mut self.panel {
                     let last = names.len().saturating_sub(1);
                     *selected = (*selected + 1).min(last);
+                } else if let Some(Panel::Options { selected }) = &mut self.panel {
+                    *selected = (*selected + 1).min(option_count().saturating_sub(1));
                 } else if let Some(Panel::ProviderModel {
                     provider_id,
                     selected,
@@ -397,6 +408,13 @@ impl TuiApp {
                         }
                     }
                 }
+                Some(Panel::Options { selected }) if character.is_ascii_digit() => {
+                    if let Some(index) = character.to_digit(10).map(|digit| digit as usize) {
+                        if index > 0 && index <= option_count() {
+                            *selected = index - 1;
+                        }
+                    }
+                }
                 Some(Panel::ProviderModel {
                     provider_id,
                     selected,
@@ -413,6 +431,10 @@ impl TuiApp {
             InputEvent::Submit => match self.panel.take() {
                 Some(Panel::Help) => {}
                 Some(Panel::Skills { .. }) => {}
+                Some(Panel::Options { selected }) => {
+                    self.toggle_option(selected);
+                    self.panel = Some(Panel::Options { selected });
+                }
                 Some(Panel::LoadMenu { names, selected }) => {
                     if let Some(name) = names.get(selected) {
                         self.load_named_conversation(name.clone());
@@ -514,6 +536,7 @@ impl TuiApp {
             Panel::LoadMenu { names, selected } => self.load_menu_lines(names, *selected),
             Panel::DeleteMenu { names, selected } => self.delete_menu_lines(names, *selected),
             Panel::Skills { skills } => self.skills_lines(skills),
+            Panel::Options { selected } => self.options_lines(*selected),
         };
 
         let paragraph = Paragraph::new(lines)
@@ -717,6 +740,43 @@ impl TuiApp {
         lines
     }
 
+    fn options_lines(&self, selected: usize) -> Vec<Line<'static>> {
+        let mut lines = vec![
+            Line::from(vec![Span::styled(
+                "Options",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )]),
+            Line::from(""),
+            Line::from(""),
+        ];
+
+        for (index, option) in option_rows(&self.state.prompt_settings).iter().enumerate() {
+            let marker = if index == selected { ">" } else { " " };
+            let circle = if option.enabled { "●" } else { "○" };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{marker} {circle} {}", option.label),
+                    Style::default()
+                        .fg(if index == selected {
+                            Color::Yellow
+                        } else {
+                            Color::Cyan
+                        })
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(format!("  {}", option.description)),
+            ]));
+        }
+
+        lines.push(Line::from(""));
+        lines.push(Line::from(
+            "Use Up/Down or number keys | Enter toggles | Esc closes",
+        ));
+        lines
+    }
+
     fn open_load_menu(&mut self) {
         match list_conversations() {
             Ok(names) => {
@@ -776,6 +836,73 @@ impl TuiApp {
         self.bus.send(Event::UserPromptSubmitted {
             text: format!("${skill_name}\n\n{prompt}"),
         });
+    }
+
+    fn handle_options_command(&mut self, argument: String) {
+        if argument.is_empty() {
+            self.panel = Some(Panel::Options { selected: 0 });
+            return;
+        }
+
+        let mut settings = self.state.prompt_settings.clone();
+        let mut parts = argument.split_whitespace();
+        let command = parts.next().unwrap_or_default();
+
+        match command {
+            "caveman" => {
+                settings.caveman_mode = parse_option_toggle(parts.next(), settings.caveman_mode);
+            }
+            "dsl" => {
+                settings.dsl_mode = parse_option_toggle(parts.next(), settings.dsl_mode);
+            }
+            "girlfriend" => {
+                settings.girlfriend_mode =
+                    parse_option_toggle(parts.next(), settings.girlfriend_mode);
+            }
+            "reset" => {
+                settings = PromptSettings::default();
+            }
+            _ => {
+                self.bus.send(Event::PromptSettingsFailed {
+                    error: "usage: /options or /options <caveman|dsl|girlfriend> [on|off|toggle]"
+                        .to_owned(),
+                });
+                return;
+            }
+        }
+
+        match save_prompt_settings(&settings) {
+            Ok(()) => {
+                self.bus.send(Event::PromptSettingsUpdated { settings });
+            }
+            Err(error) => {
+                self.bus.send(Event::PromptSettingsFailed {
+                    error: error.to_string(),
+                });
+            }
+        }
+    }
+
+    fn toggle_option(&mut self, selected: usize) {
+        let mut settings = self.state.prompt_settings.clone();
+
+        match selected {
+            0 => settings.caveman_mode = !settings.caveman_mode,
+            1 => settings.dsl_mode = !settings.dsl_mode,
+            2 => settings.girlfriend_mode = !settings.girlfriend_mode,
+            _ => return,
+        }
+
+        match save_prompt_settings(&settings) {
+            Ok(()) => {
+                self.bus.send(Event::PromptSettingsUpdated { settings });
+            }
+            Err(error) => {
+                self.bus.send(Event::PromptSettingsFailed {
+                    error: error.to_string(),
+                });
+            }
+        }
     }
 
     fn load_named_conversation(&mut self, name: String) {
@@ -1191,6 +1318,45 @@ fn provider_models(
         .find(|provider| provider.id == provider_id)
         .map(|provider| provider.models)
         .unwrap_or_default()
+}
+
+struct OptionRow {
+    label: &'static str,
+    description: &'static str,
+    enabled: bool,
+}
+
+fn option_rows(settings: &PromptSettings) -> [OptionRow; 3] {
+    [
+        OptionRow {
+            label: "Caveman",
+            description: "short simple English for token thrift",
+            enabled: settings.caveman_mode,
+        },
+        OptionRow {
+            label: "DSL",
+            description: "prompt-friendly sections like intent:, plan:, next:",
+            enabled: settings.dsl_mode,
+        },
+        OptionRow {
+            label: "Girlfriend",
+            description: "warm affectionate support, still technical",
+            enabled: settings.girlfriend_mode,
+        },
+    ]
+}
+
+fn option_count() -> usize {
+    3
+}
+
+fn parse_option_toggle(value: Option<&str>, current: bool) -> bool {
+    match value {
+        Some("on") => true,
+        Some("off") => false,
+        Some("toggle") | None => !current,
+        Some(_) => current,
+    }
 }
 
 fn default_conversation_name() -> String {

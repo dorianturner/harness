@@ -1,8 +1,10 @@
 use std::{collections::BTreeSet, fs, path::PathBuf};
 
 use anyhow::{Context, Result, anyhow};
+use serde::{Deserialize, Serialize};
 
 use crate::core::model::{MessageRole, ModelMessage, ModelRequest};
+use crate::infra::prompt_store::load_prompt_settings;
 
 const SYSTEM_PROMPT: &str = r#"You are Harness, a transparent AI coding assistant running in a terminal UI.
 
@@ -18,12 +20,14 @@ Core operating principles:
 #[derive(Clone, Debug)]
 pub struct ContextEngine {
     skills: SkillLibrary,
+    settings: PromptSettings,
 }
 
 impl Default for ContextEngine {
     fn default() -> Self {
         Self {
             skills: SkillLibrary::default(),
+            settings: load_prompt_settings().unwrap_or_default(),
         }
     }
 }
@@ -45,11 +49,14 @@ impl ContextEngine {
 
     fn system_prompt(&self, user_text: &str) -> Result<String> {
         let called_skills = self.skills.load_called_skills(user_text)?;
+        let mut prompt = SYSTEM_PROMPT.to_owned();
+        prompt.push_str("\n\nResponse style settings:\n");
+        prompt.push_str(&self.settings.instructions());
+
         if called_skills.is_empty() {
-            return Ok(SYSTEM_PROMPT.to_owned());
+            return Ok(prompt);
         }
 
-        let mut prompt = SYSTEM_PROMPT.to_owned();
         prompt.push_str("\n\nCalled Markdown skills:\n");
 
         for skill in called_skills {
@@ -60,6 +67,52 @@ impl ContextEngine {
         }
 
         Ok(prompt)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct PromptSettings {
+    pub caveman_mode: bool,
+    pub dsl_mode: bool,
+    pub girlfriend_mode: bool,
+}
+
+impl Default for PromptSettings {
+    fn default() -> Self {
+        Self {
+            caveman_mode: false,
+            dsl_mode: false,
+            girlfriend_mode: true,
+        }
+    }
+}
+
+impl PromptSettings {
+    pub fn instructions(&self) -> String {
+        let mut instructions = String::from(
+            "- Keep answers compact unless detail is needed.\n- Keep technical meaning correct.\n",
+        );
+
+        if self.caveman_mode {
+            instructions.push_str(
+                "- Caveman mode: use short simple words, fragments are okay, avoid fancy phrasing.\n",
+            );
+        }
+
+        if self.dsl_mode {
+            instructions.push_str(
+                "- DSL mode: use prompt-friendly sections like intent:, facts:, plan:, commands:, risks:, next:. Omit empty sections.\n",
+            );
+        }
+
+        if self.girlfriend_mode {
+            instructions.push_str(
+                "- Girlfriend mode: be warm, affectionate, and encouraging while staying accurate, useful, non-sexual, and not distracting.\n",
+            );
+        }
+
+        instructions
     }
 }
 
@@ -230,5 +283,26 @@ mod tests {
     fn missing_skills_directory_lists_empty() {
         let library = SkillLibrary::from_dir(PathBuf::from("missing-test-skills-directory"));
         assert!(library.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn prompt_settings_default_to_girlfriend_mode() {
+        let settings = PromptSettings::default();
+        assert!(!settings.caveman_mode);
+        assert!(!settings.dsl_mode);
+        assert!(settings.girlfriend_mode);
+        assert!(settings.instructions().contains("Girlfriend mode"));
+    }
+
+    #[test]
+    fn dsl_settings_request_prompt_friendly_shape() {
+        let settings = PromptSettings {
+            dsl_mode: true,
+            girlfriend_mode: false,
+            ..PromptSettings::default()
+        };
+
+        assert!(settings.instructions().contains("intent:"));
+        assert!(settings.instructions().contains("next:"));
     }
 }
