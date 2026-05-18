@@ -45,5 +45,24 @@ pub enum Event {
     ProviderConfigurationFailed {
         error: String,
     },
+    CommandFailed {
+        error: String,
+    },
+    ToolRunRequested {
+        command: String,
+    },
+    ToolRunStarted {
+        command: String,
+    },
+    ToolRunFinished {
+        command: String,
+        exit_code: Option<i32>,
+        stdout: String,
+        stderr: String,
+    },
+    ToolRunFailed {
+        command: String,
+        error: String,
+    },
     QuitRequested,
 }

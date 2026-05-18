@@ -33,6 +33,9 @@ pub struct TuiApp {
     follow_conversation: bool,
     last_ctrl_c: Option<Instant>,
     conversation_name: String,
+    prompt_history: Vec<String>,
+    prompt_history_index: Option<usize>,
+    prompt_history_draft: String,
 }
 
 enum Panel {
@@ -73,6 +76,9 @@ impl TuiApp {
             follow_conversation: true,
             last_ctrl_c: None,
             conversation_name: default_conversation_name(),
+            prompt_history: Vec::new(),
+            prompt_history_index: None,
+            prompt_history_draft: String::new(),
         }
     }
 
@@ -111,10 +117,12 @@ impl TuiApp {
             InputEvent::Character(character) => {
                 self.input.push(character);
                 self.reset_autocomplete();
+                self.reset_prompt_history_navigation();
             }
             InputEvent::Backspace => {
                 self.input.pop();
                 self.reset_autocomplete();
+                self.reset_prompt_history_navigation();
             }
             InputEvent::Tab => {
                 self.accept_autocomplete();
@@ -127,15 +135,24 @@ impl TuiApp {
                         return;
                     }
 
+                    self.push_prompt_history(text.clone());
                     self.input.clear();
                     self.submit_prompt_or_command(text);
                 }
             }
             InputEvent::Up => {
-                self.move_autocomplete_up();
+                if self.prompt_history_index.is_some() || self.command_suggestions().is_empty() {
+                    self.recall_previous_prompt();
+                } else {
+                    self.move_autocomplete_up();
+                }
             }
             InputEvent::Down => {
-                self.move_autocomplete_down();
+                if self.prompt_history_index.is_some() || self.command_suggestions().is_empty() {
+                    self.recall_next_prompt();
+                } else {
+                    self.move_autocomplete_down();
+                }
             }
             InputEvent::PageUp => {
                 self.scroll_conversation_up(8);
@@ -254,8 +271,19 @@ impl TuiApp {
                     self.delete_named_conversation(argument);
                 }
             }
+            "/btw" => {
+                if argument.is_empty() {
+                    self.bus.send(Event::CommandFailed {
+                        error: "usage: /btw <follow-up prompt>".to_owned(),
+                    });
+                } else {
+                    self.bus.send(Event::UserPromptSubmitted {
+                        text: format!("By the way, {argument}"),
+                    });
+                }
+            }
             _ if command.starts_with('/') => {
-                self.bus.send(Event::ProviderConfigurationFailed {
+                self.bus.send(Event::CommandFailed {
                     error: format!("unknown command: {text}"),
                 });
             }
@@ -912,6 +940,7 @@ impl TuiApp {
         if let Some(command) = suggestions.get(self.autocomplete_selected) {
             self.input = command.name.to_owned();
             self.autocomplete_selected = 0;
+            self.reset_prompt_history_navigation();
         }
     }
 
@@ -923,6 +952,60 @@ impl TuiApp {
         self.command_suggestions()
             .get(self.autocomplete_selected)
             .is_some_and(|command| command.name != self.input)
+    }
+
+    fn push_prompt_history(&mut self, text: String) {
+        if self.prompt_history.last() != Some(&text) {
+            self.prompt_history.push(text);
+        }
+
+        const MAX_PROMPT_HISTORY: usize = 100;
+        if self.prompt_history.len() > MAX_PROMPT_HISTORY {
+            let overflow = self.prompt_history.len() - MAX_PROMPT_HISTORY;
+            self.prompt_history.drain(0..overflow);
+        }
+
+        self.reset_prompt_history_navigation();
+    }
+
+    fn recall_previous_prompt(&mut self) {
+        if self.prompt_history.is_empty() {
+            return;
+        }
+
+        let index = match self.prompt_history_index {
+            Some(index) => index.saturating_sub(1),
+            None => {
+                self.prompt_history_draft = self.input.clone();
+                self.prompt_history.len() - 1
+            }
+        };
+
+        self.prompt_history_index = Some(index);
+        self.input = self.prompt_history[index].clone();
+        self.reset_autocomplete();
+    }
+
+    fn recall_next_prompt(&mut self) {
+        let Some(index) = self.prompt_history_index else {
+            return;
+        };
+
+        if index + 1 < self.prompt_history.len() {
+            let next_index = index + 1;
+            self.prompt_history_index = Some(next_index);
+            self.input = self.prompt_history[next_index].clone();
+        } else {
+            self.prompt_history_index = None;
+            self.input = std::mem::take(&mut self.prompt_history_draft);
+        }
+
+        self.reset_autocomplete();
+    }
+
+    fn reset_prompt_history_navigation(&mut self) {
+        self.prompt_history_index = None;
+        self.prompt_history_draft.clear();
     }
 
     fn scroll_conversation_up(&mut self, amount: u16) {

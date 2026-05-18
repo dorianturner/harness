@@ -26,5 +26,13 @@ pub fn command_definitions() -> &'static [CommandDefinition] {
             name: "/delete",
             description: "Delete an old saved conversation.",
         },
+        CommandDefinition {
+            name: "/btw",
+            description: "Submit a quick by-the-way follow-up prompt.",
+        },
+        CommandDefinition {
+            name: "/run",
+            description: "Run a shell command inside nix develop.",
+        },
     ]
 }
