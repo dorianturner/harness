@@ -1,6 +1,7 @@
 use crate::core::context::PromptSettings;
-use crate::core::events::Event;
+use crate::core::events::{Event, ToolRequest};
 use crate::core::model::MessageRole;
+use crate::infra::access_store::{AccessSettings, load_access_settings};
 use crate::infra::prompt_store::load_prompt_settings;
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
@@ -19,6 +20,7 @@ pub struct AppState {
     pub provider_id: String,
     pub provider_model: Option<String>,
     pub prompt_settings: PromptSettings,
+    pub access_settings: AccessSettings,
     pub status_message: Option<String>,
     pub is_tool_running: bool,
     pub should_quit: bool,
@@ -30,6 +32,7 @@ impl AppState {
             provider_id,
             provider_model,
             prompt_settings: load_prompt_settings().unwrap_or_default(),
+            access_settings: load_access_settings().unwrap_or_default(),
             ..Self::default()
         }
     }
@@ -141,8 +144,38 @@ impl AppState {
             Event::PromptSettingsFailed { error } => {
                 self.status_message = Some(format!("prompt settings error: {error}"));
             }
-            Event::ToolRunRequested { command } => {
-                self.status_message = Some(format!("tool queued: {command}"));
+            Event::AccessSettingsUpdated { settings } => {
+                self.access_settings = settings.clone();
+                self.status_message = Some(format!(
+                    "access: run {}, write {}",
+                    if settings.require_command_confirmation {
+                        "required"
+                    } else {
+                        "disabled"
+                    },
+                    if settings.require_file_write_confirmation {
+                        "required"
+                    } else {
+                        "disabled"
+                    }
+                ));
+            }
+            Event::AccessSettingsFailed { error } => {
+                self.status_message = Some(format!("access settings error: {error}"));
+            }
+            Event::ToolApprovalRequested { id, request, .. } => {
+                self.status_message = Some(format!(
+                    "approval #{id} needed: {}",
+                    tool_request_label(request)
+                ));
+            }
+            Event::ToolDenied { id, request } => {
+                self.status_message =
+                    Some(format!("denied #{id}: {}", tool_request_label(request)));
+            }
+            Event::ToolApproved { id, request } => {
+                self.status_message =
+                    Some(format!("approved #{id}: {}", tool_request_label(request)));
             }
             Event::ToolRunStarted { command } => {
                 self.is_tool_running = true;
@@ -181,11 +214,38 @@ impl AppState {
                 self.is_tool_running = false;
                 self.status_message = Some("tool interrupted".to_owned());
             }
+            Event::ToolWriteStarted { path } => {
+                self.is_tool_running = true;
+                self.status_message = Some(format!("writing file: {path}"));
+            }
+            Event::ToolWriteFinished { path, bytes } => {
+                self.conversation.push(ConversationItem {
+                    role: MessageRole::System,
+                    content: format!("Wrote `{path}` ({bytes} bytes)."),
+                });
+                self.is_tool_running = false;
+                self.status_message = Some(format!("wrote file: {path}"));
+            }
+            Event::ToolWriteFailed { path, error } => {
+                self.conversation.push(ConversationItem {
+                    role: MessageRole::System,
+                    content: format!("Failed to write `{path}`:\n\n```text\n{error}\n```"),
+                });
+                self.is_tool_running = false;
+                self.status_message = Some(format!("write failed: {error}"));
+            }
             Event::QuitRequested => {
                 self.should_quit = true;
             }
             Event::StreamInterruptRequested => {}
         }
+    }
+}
+
+fn tool_request_label(request: &ToolRequest) -> String {
+    match request {
+        ToolRequest::RunCommand { command } => format!("run `{command}`"),
+        ToolRequest::WriteFile { path, .. } => format!("write `{path}`"),
     }
 }
 

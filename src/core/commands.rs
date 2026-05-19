@@ -46,5 +46,9 @@ pub fn command_definitions() -> &'static [CommandDefinition] {
             name: "/options",
             description: "Toggle system prompt modes.",
         },
+        CommandDefinition {
+            name: "/access",
+            description: "Toggle confirmation separately for command runs and file writes.",
+        },
     ]
 }

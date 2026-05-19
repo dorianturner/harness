@@ -1,4 +1,8 @@
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{
+    fs,
+    path::PathBuf,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 use ratatui::{
     Frame,
@@ -11,9 +15,10 @@ use ratatui_markdown::{markdown::MarkdownRenderer, theme::ThemeConfig};
 
 use crate::core::commands::command_definitions;
 use crate::core::context::{PromptSettings, SkillSummary, default_skill_library};
-use crate::core::events::Event;
+use crate::core::events::{Event, ToolRequest};
 use crate::core::model::MessageRole;
 use crate::core::state::AppState;
+use crate::infra::access_store::{AccessSettings, save_access_settings};
 use crate::infra::conversation_store::{
     delete_conversation, list_conversations, load_conversation as load_saved_conversation,
     save_conversation,
@@ -38,6 +43,7 @@ pub struct TuiApp {
     prompt_history: Vec<String>,
     prompt_history_index: Option<usize>,
     prompt_history_draft: String,
+    next_local_tool_id: u64,
 }
 
 enum Panel {
@@ -68,6 +74,14 @@ enum Panel {
     Options {
         selected: usize,
     },
+    Access {
+        selected: usize,
+    },
+    ConfirmTool {
+        id: u64,
+        request: ToolRequest,
+        reason: String,
+    },
 }
 
 impl TuiApp {
@@ -87,6 +101,7 @@ impl TuiApp {
             prompt_history: Vec::new(),
             prompt_history_index: None,
             prompt_history_draft: String::new(),
+            next_local_tool_id: 1,
         }
     }
 
@@ -115,6 +130,19 @@ impl TuiApp {
         }
 
         self.handle_conversation_persistence(event);
+
+        if let Event::ToolApprovalRequested {
+            id,
+            request,
+            reason,
+        } = event
+        {
+            self.panel = Some(Panel::ConfirmTool {
+                id: *id,
+                request: request.clone(),
+                reason: reason.clone(),
+            });
+        }
     }
 
     pub fn handle_input(&mut self, input: InputEvent) {
@@ -151,14 +179,14 @@ impl TuiApp {
                 }
             }
             InputEvent::Up => {
-                if self.prompt_history_index.is_some() || self.command_suggestions().is_empty() {
+                if self.prompt_history_index.is_some() || !self.has_active_autocomplete() {
                     self.recall_previous_prompt();
                 } else {
                     self.move_autocomplete_up();
                 }
             }
             InputEvent::Down => {
-                if self.prompt_history_index.is_some() || self.command_suggestions().is_empty() {
+                if self.prompt_history_index.is_some() || !self.has_active_autocomplete() {
                     self.recall_next_prompt();
                 } else {
                     self.move_autocomplete_down();
@@ -298,7 +326,7 @@ impl TuiApp {
                         error: "usage: /run <shell command>".to_owned(),
                     });
                 } else {
-                    self.bus.send(Event::ToolRunRequested { command: argument });
+                    self.request_tool(ToolRequest::RunCommand { command: argument });
                 }
             }
             "/skills" => {
@@ -309,6 +337,9 @@ impl TuiApp {
             }
             "/options" => {
                 self.handle_options_command(argument);
+            }
+            "/access" => {
+                self.handle_access_command(argument);
             }
             _ if command.starts_with('/') => {
                 self.bus.send(Event::CommandFailed {
@@ -324,7 +355,11 @@ impl TuiApp {
     fn handle_panel_input(&mut self, input: InputEvent) {
         match input {
             InputEvent::Escape => {
-                self.panel = None;
+                if let Some(Panel::ConfirmTool { id, request, .. }) = self.panel.take() {
+                    self.bus.send(Event::ToolDenied { id, request });
+                } else {
+                    self.panel = None;
+                }
             }
             InputEvent::Quit => {
                 self.handle_ctrl_c();
@@ -344,6 +379,8 @@ impl TuiApp {
                 } else if let Some(Panel::DeleteMenu { selected, .. }) = &mut self.panel {
                     *selected = selected.saturating_sub(1);
                 } else if let Some(Panel::Options { selected }) = &mut self.panel {
+                    *selected = selected.saturating_sub(1);
+                } else if let Some(Panel::Access { selected }) = &mut self.panel {
                     *selected = selected.saturating_sub(1);
                 } else if let Some(Panel::ProviderModel {
                     provider_id,
@@ -367,6 +404,8 @@ impl TuiApp {
                     *selected = (*selected + 1).min(last);
                 } else if let Some(Panel::Options { selected }) = &mut self.panel {
                     *selected = (*selected + 1).min(option_count().saturating_sub(1));
+                } else if let Some(Panel::Access { selected }) = &mut self.panel {
+                    *selected = (*selected + 1).min(access_option_count().saturating_sub(1));
                 } else if let Some(Panel::ProviderModel {
                     provider_id,
                     selected,
@@ -415,6 +454,13 @@ impl TuiApp {
                         }
                     }
                 }
+                Some(Panel::Access { selected }) if character.is_ascii_digit() => {
+                    if let Some(index) = character.to_digit(10).map(|digit| digit as usize) {
+                        if index > 0 && index <= access_option_count() {
+                            *selected = index - 1;
+                        }
+                    }
+                }
                 Some(Panel::ProviderModel {
                     provider_id,
                     selected,
@@ -431,9 +477,16 @@ impl TuiApp {
             InputEvent::Submit => match self.panel.take() {
                 Some(Panel::Help) => {}
                 Some(Panel::Skills { .. }) => {}
+                Some(Panel::Access { selected }) => {
+                    self.toggle_access_option(selected);
+                    self.panel = Some(Panel::Access { selected });
+                }
                 Some(Panel::Options { selected }) => {
                     self.toggle_option(selected);
                     self.panel = Some(Panel::Options { selected });
+                }
+                Some(Panel::ConfirmTool { id, request, .. }) => {
+                    self.bus.send(Event::ToolApproved { id, request });
                 }
                 Some(Panel::LoadMenu { names, selected }) => {
                     if let Some(name) = names.get(selected) {
@@ -537,6 +590,10 @@ impl TuiApp {
             Panel::DeleteMenu { names, selected } => self.delete_menu_lines(names, *selected),
             Panel::Skills { skills } => self.skills_lines(skills),
             Panel::Options { selected } => self.options_lines(*selected),
+            Panel::Access { selected } => self.access_lines(*selected),
+            Panel::ConfirmTool {
+                request, reason, ..
+            } => self.confirm_tool_lines(request, reason),
         };
 
         let paragraph = Paragraph::new(lines)
@@ -777,6 +834,73 @@ impl TuiApp {
         lines
     }
 
+    fn access_lines(&self, selected: usize) -> Vec<Line<'static>> {
+        let mut lines = vec![
+            Line::from(vec![Span::styled(
+                "Access",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )]),
+            Line::from(""),
+            Line::from(""),
+        ];
+
+        for (index, option) in access_rows(&self.state.access_settings).iter().enumerate() {
+            let marker = if index == selected { ">" } else { " " };
+            let circle = if option.enabled { "●" } else { "○" };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{marker} {circle} {}", option.label),
+                    Style::default()
+                        .fg(if index == selected {
+                            Color::Yellow
+                        } else {
+                            Color::Cyan
+                        })
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(format!("  {}", option.description)),
+            ]));
+        }
+
+        lines.push(Line::from(""));
+        lines.push(Line::from(
+            "Use Up/Down or number keys | Enter toggles | Esc closes",
+        ));
+        lines
+    }
+
+    fn confirm_tool_lines(&self, request: &ToolRequest, reason: &str) -> Vec<Line<'static>> {
+        let mut lines = vec![
+            Line::from(vec![Span::styled(
+                "Confirm Tool Access",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )]),
+            Line::from(""),
+            Line::from(reason.to_owned()),
+            Line::from(""),
+        ];
+
+        match request {
+            ToolRequest::RunCommand { command } => {
+                lines.push(Line::from("Run command in nix develop:"));
+                lines.push(Line::from(command.clone()));
+            }
+            ToolRequest::WriteFile { path, content } => {
+                lines.push(Line::from("Write file:"));
+                lines.push(Line::from(path.clone()));
+                lines.push(Line::from(format!("{} bytes", content.len())));
+            }
+        }
+
+        lines.push(Line::from(""));
+        lines.push(Line::from("Enter approves | Esc denies | Ctrl-C quits"));
+        lines
+    }
+
     fn open_load_menu(&mut self) {
         match list_conversations() {
             Ok(names) => {
@@ -883,6 +1007,69 @@ impl TuiApp {
         }
     }
 
+    fn handle_access_command(&mut self, argument: String) {
+        if argument.is_empty() {
+            self.panel = Some(Panel::Access { selected: 0 });
+            return;
+        }
+
+        let mut settings = self.state.access_settings.clone();
+        let mut parts = argument.split_whitespace();
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some("run" | "command" | "commands"), Some(value), None) => {
+                settings.require_command_confirmation =
+                    parse_option_toggle(Some(value), settings.require_command_confirmation);
+                self.save_access_settings(settings);
+            }
+            (Some("write" | "file" | "files"), Some(value), None) => {
+                settings.require_file_write_confirmation =
+                    parse_option_toggle(Some(value), settings.require_file_write_confirmation);
+                self.save_access_settings(settings);
+            }
+            (Some("all" | "confirm"), Some(value), None) => {
+                let all_enabled = settings.require_command_confirmation
+                    && settings.require_file_write_confirmation;
+                let enabled = parse_option_toggle(Some(value), all_enabled);
+                settings.require_command_confirmation = enabled;
+                settings.require_file_write_confirmation = enabled;
+                self.save_access_settings(settings);
+            }
+            _ => {
+                self.bus.send(Event::AccessSettingsFailed {
+                    error: "usage: /access or /access <run|write|all> <on|off|toggle>".to_owned(),
+                });
+            }
+        }
+    }
+
+    fn save_access_settings(&mut self, settings: AccessSettings) {
+        match save_access_settings(&settings) {
+            Ok(()) => self.bus.send(Event::AccessSettingsUpdated { settings }),
+            Err(error) => self.bus.send(Event::AccessSettingsFailed {
+                error: error.to_string(),
+            }),
+        }
+    }
+
+    fn request_tool(&mut self, request: ToolRequest) {
+        let id = self.next_local_tool_id;
+        self.next_local_tool_id += 1;
+
+        if self
+            .state
+            .access_settings
+            .requires_confirmation_for(&request)
+        {
+            self.panel = Some(Panel::ConfirmTool {
+                id,
+                request,
+                reason: "tool access requires confirmation".to_owned(),
+            });
+        } else {
+            self.bus.send(Event::ToolApproved { id, request });
+        }
+    }
+
     fn toggle_option(&mut self, selected: usize) {
         let mut settings = self.state.prompt_settings.clone();
 
@@ -903,6 +1090,23 @@ impl TuiApp {
                 });
             }
         }
+    }
+
+    fn toggle_access_option(&mut self, selected: usize) {
+        let mut settings = self.state.access_settings.clone();
+
+        match selected {
+            0 => {
+                settings.require_command_confirmation = !settings.require_command_confirmation;
+            }
+            1 => {
+                settings.require_file_write_confirmation =
+                    !settings.require_file_write_confirmation;
+            }
+            _ => return,
+        }
+
+        self.save_access_settings(settings);
     }
 
     fn load_named_conversation(&mut self, name: String) {
@@ -1070,7 +1274,7 @@ impl TuiApp {
     }
 
     fn render_autocomplete(&self, frame: &mut Frame<'_>, input_area: Rect) {
-        let suggestions = self.command_suggestions();
+        let suggestions = self.autocomplete_suggestions();
 
         if suggestions.is_empty() || self.panel.is_some() {
             return;
@@ -1087,7 +1291,7 @@ impl TuiApp {
         let lines = suggestions
             .iter()
             .enumerate()
-            .map(|(index, command)| {
+            .map(|(index, suggestion)| {
                 let marker = if index == self.autocomplete_selected {
                     ">"
                 } else {
@@ -1095,7 +1299,7 @@ impl TuiApp {
                 };
                 Line::from(vec![
                     Span::styled(
-                        format!("{marker} {}", command.name),
+                        format!("{marker} {}", suggestion.insert_text),
                         Style::default()
                             .fg(if index == self.autocomplete_selected {
                                 Color::Yellow
@@ -1104,7 +1308,7 @@ impl TuiApp {
                             })
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::raw(format!("  {}", command.description)),
+                    Span::raw(format!("  {}", suggestion.description)),
                 ])
             })
             .collect::<Vec<_>>();
@@ -1131,8 +1335,26 @@ impl TuiApp {
             .collect()
     }
 
+    fn autocomplete_suggestions(&self) -> Vec<AutocompleteSuggestion> {
+        if self.current_file_reference().is_some() {
+            return self.file_suggestions();
+        }
+
+        self.command_suggestions()
+            .into_iter()
+            .map(|command| AutocompleteSuggestion {
+                insert_text: command.name.to_owned(),
+                description: command.description.to_owned(),
+            })
+            .collect()
+    }
+
+    fn has_active_autocomplete(&self) -> bool {
+        self.input.starts_with('/') || self.current_file_reference().is_some()
+    }
+
     fn reset_autocomplete(&mut self) {
-        let len = self.command_suggestions().len();
+        let len = self.autocomplete_suggestions().len();
         if len == 0 {
             self.autocomplete_selected = 0;
         } else {
@@ -1141,7 +1363,7 @@ impl TuiApp {
     }
 
     fn move_autocomplete_up(&mut self) {
-        if self.command_suggestions().is_empty() {
+        if self.autocomplete_suggestions().is_empty() {
             return;
         }
 
@@ -1149,7 +1371,7 @@ impl TuiApp {
     }
 
     fn move_autocomplete_down(&mut self) {
-        let len = self.command_suggestions().len();
+        let len = self.autocomplete_suggestions().len();
         if len == 0 {
             return;
         }
@@ -1158,22 +1380,21 @@ impl TuiApp {
     }
 
     fn accept_autocomplete(&mut self) {
-        let suggestions = self.command_suggestions();
-        if let Some(command) = suggestions.get(self.autocomplete_selected) {
-            self.input = command.name.to_owned();
+        let suggestions = self.autocomplete_suggestions();
+        if let Some(suggestion) = suggestions.get(self.autocomplete_selected) {
+            self.replace_current_completion(&suggestion.insert_text);
             self.autocomplete_selected = 0;
             self.reset_prompt_history_navigation();
         }
     }
 
     fn should_accept_autocomplete_on_submit(&self) -> bool {
-        if !self.input.starts_with('/') {
-            return false;
-        }
-
-        self.command_suggestions()
+        self.autocomplete_suggestions()
             .get(self.autocomplete_selected)
-            .is_some_and(|command| command.name != self.input)
+            .is_some_and(|suggestion| {
+                self.current_completion_text()
+                    .is_some_and(|current| current != suggestion.insert_text)
+            })
     }
 
     fn push_prompt_history(&mut self, text: String) {
@@ -1320,7 +1541,71 @@ fn provider_models(
         .unwrap_or_default()
 }
 
+struct AutocompleteSuggestion {
+    insert_text: String,
+    description: String,
+}
+
+impl TuiApp {
+    fn current_file_reference(&self) -> Option<(usize, String)> {
+        let start = self
+            .input
+            .char_indices()
+            .rev()
+            .find(|(_, character)| character.is_whitespace())
+            .map(|(index, character)| index + character.len_utf8())
+            .unwrap_or(0);
+        let token = &self.input[start..];
+
+        token
+            .strip_prefix('@')
+            .map(|query| (start, query.to_owned()))
+    }
+
+    fn current_completion_text(&self) -> Option<String> {
+        if let Some((_, query)) = self.current_file_reference() {
+            return Some(query);
+        }
+
+        if self.input.starts_with('/') {
+            return Some(self.input.clone());
+        }
+
+        None
+    }
+
+    fn replace_current_completion(&mut self, value: &str) {
+        if let Some((start, _)) = self.current_file_reference() {
+            self.input.replace_range(start.., &format!("@{value}"));
+        } else {
+            self.input = value.to_owned();
+        }
+    }
+
+    fn file_suggestions(&self) -> Vec<AutocompleteSuggestion> {
+        let Some((_, query)) = self.current_file_reference() else {
+            return Vec::new();
+        };
+
+        project_files()
+            .into_iter()
+            .filter(|path| fuzzy_match(path, &query))
+            .take(8)
+            .map(|path| AutocompleteSuggestion {
+                insert_text: path,
+                description: "file reference".to_owned(),
+            })
+            .collect()
+    }
+}
+
 struct OptionRow {
+    label: &'static str,
+    description: &'static str,
+    enabled: bool,
+}
+
+struct AccessRow {
     label: &'static str,
     description: &'static str,
     enabled: bool,
@@ -1350,6 +1635,25 @@ fn option_count() -> usize {
     3
 }
 
+fn access_rows(settings: &AccessSettings) -> [AccessRow; 2] {
+    [
+        AccessRow {
+            label: "Confirm command runs",
+            description: "ask before running shell commands in nix develop",
+            enabled: settings.require_command_confirmation,
+        },
+        AccessRow {
+            label: "Confirm file writes",
+            description: "ask before creating or editing project files",
+            enabled: settings.require_file_write_confirmation,
+        },
+    ]
+}
+
+fn access_option_count() -> usize {
+    2
+}
+
 fn parse_option_toggle(value: Option<&str>, current: bool) -> bool {
     match value {
         Some("on") => true,
@@ -1357,6 +1661,66 @@ fn parse_option_toggle(value: Option<&str>, current: bool) -> bool {
         Some("toggle") | None => !current,
         Some(_) => current,
     }
+}
+
+fn project_files() -> Vec<String> {
+    let mut files = Vec::new();
+    collect_project_files(PathBuf::from("."), &mut files, 0);
+    files.sort();
+    files
+}
+
+fn collect_project_files(path: PathBuf, files: &mut Vec<String>, depth: usize) {
+    if depth > 5 || files.len() >= 500 {
+        return;
+    }
+
+    let Ok(entries) = fs::read_dir(&path) else {
+        return;
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+
+        if name.starts_with('.') || matches!(name.as_ref(), "target" | "result" | "node_modules") {
+            continue;
+        }
+
+        if path.is_dir() {
+            collect_project_files(path, files, depth + 1);
+        } else if path.is_file() {
+            if let Ok(relative) = path.strip_prefix(".") {
+                files.push(relative.display().to_string());
+            }
+        }
+    }
+}
+
+fn fuzzy_match(value: &str, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+
+    let mut chars = query
+        .chars()
+        .map(|character| character.to_ascii_lowercase());
+    let mut current = chars.next();
+
+    for character in value
+        .chars()
+        .map(|character| character.to_ascii_lowercase())
+    {
+        if Some(character) == current {
+            current = chars.next();
+            if current.is_none() {
+                return true;
+            }
+        }
+    }
+
+    false
 }
 
 fn default_conversation_name() -> String {

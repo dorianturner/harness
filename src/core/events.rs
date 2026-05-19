@@ -1,5 +1,12 @@
 use crate::core::context::PromptSettings;
 use crate::core::state::ConversationItem;
+use crate::infra::access_store::AccessSettings;
+
+#[derive(Clone, Debug)]
+pub enum ToolRequest {
+    RunCommand { command: String },
+    WriteFile { path: String, content: String },
+}
 
 #[derive(Clone)]
 pub enum Event {
@@ -55,8 +62,24 @@ pub enum Event {
     PromptSettingsFailed {
         error: String,
     },
-    ToolRunRequested {
-        command: String,
+    AccessSettingsUpdated {
+        settings: AccessSettings,
+    },
+    AccessSettingsFailed {
+        error: String,
+    },
+    ToolApprovalRequested {
+        id: u64,
+        request: ToolRequest,
+        reason: String,
+    },
+    ToolApproved {
+        id: u64,
+        request: ToolRequest,
+    },
+    ToolDenied {
+        id: u64,
+        request: ToolRequest,
     },
     ToolInterruptRequested,
     ToolRunStarted {
@@ -73,5 +96,16 @@ pub enum Event {
         error: String,
     },
     ToolRunInterrupted,
+    ToolWriteStarted {
+        path: String,
+    },
+    ToolWriteFinished {
+        path: String,
+        bytes: usize,
+    },
+    ToolWriteFailed {
+        path: String,
+        error: String,
+    },
     QuitRequested,
 }

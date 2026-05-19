@@ -6,17 +6,6 @@ use serde::{Deserialize, Serialize};
 use crate::core::model::{MessageRole, ModelMessage, ModelRequest};
 use crate::infra::prompt_store::load_prompt_settings;
 
-const SYSTEM_PROMPT: &str = r#"You are Harness, a transparent AI coding assistant running in a terminal UI.
-
-Core operating principles:
-- Be concise, explicit, and technically careful.
-- Explain assumptions when they matter.
-- Prefer reproducible commands and Nix-aware workflows.
-- Do not claim to have run commands unless tool output is present in the conversation.
-- Ask before suggesting destructive operations.
-- Treat skills as user-selected operating instructions. If a skill is provided, follow it for the relevant part of the answer.
-"#;
-
 #[derive(Clone, Debug)]
 pub struct ContextEngine {
     skills: SkillLibrary,
@@ -49,11 +38,12 @@ impl ContextEngine {
 
     fn system_prompt(&self, user_text: &str) -> Result<String> {
         let called_skills = self.skills.load_called_skills(user_text)?;
-        let mut prompt = SYSTEM_PROMPT.to_owned();
+        let mut prompt = self.skills.load_prompt_fragment("system")?;
         prompt.push_str("\n\nResponse style settings:\n");
-        prompt.push_str(&self.settings.instructions());
+        prompt.push_str(&self.settings.instructions(&self.skills)?);
 
         if called_skills.is_empty() {
+            append_referenced_files(&mut prompt, user_text);
             return Ok(prompt);
         }
 
@@ -66,6 +56,7 @@ impl ContextEngine {
             ));
         }
 
+        append_referenced_files(&mut prompt, user_text);
         Ok(prompt)
     }
 }
@@ -89,30 +80,33 @@ impl Default for PromptSettings {
 }
 
 impl PromptSettings {
-    pub fn instructions(&self) -> String {
-        let mut instructions = String::from(
-            "- Keep answers compact unless detail is needed.\n- Keep technical meaning correct.\n",
-        );
+    pub fn instructions(&self, prompts: &SkillLibrary) -> Result<String> {
+        let mut instructions = prompts.load_prompt_fragment("default-response")?;
+
+        for name in self.enabled_prompt_fragments() {
+            instructions.push_str("\n\n");
+            instructions.push_str(&prompts.load_prompt_fragment(name)?);
+        }
+
+        Ok(instructions)
+    }
+
+    fn enabled_prompt_fragments(&self) -> Vec<&'static str> {
+        let mut names = Vec::new();
 
         if self.caveman_mode {
-            instructions.push_str(
-                "- Caveman mode: use short simple words, fragments are okay, avoid fancy phrasing.\n",
-            );
+            names.push("caveman-mode");
         }
 
         if self.dsl_mode {
-            instructions.push_str(
-                "- DSL mode: use prompt-friendly sections like intent:, facts:, plan:, commands:, risks:, next:. Omit empty sections.\n",
-            );
+            names.push("dsl-mode");
         }
 
         if self.girlfriend_mode {
-            instructions.push_str(
-                "- Girlfriend mode: be warm, affectionate, and encouraging while staying accurate, useful, non-sexual, and not distracting.\n",
-            );
+            names.push("girlfriend-mode");
         }
 
-        instructions
+        names
     }
 }
 
@@ -143,6 +137,11 @@ impl Default for SkillLibrary {
             if !roots.contains(&path) {
                 roots.push(path);
             }
+        }
+
+        let source_skills = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("skills");
+        if !roots.contains(&source_skills) {
+            roots.push(source_skills);
         }
 
         Self { roots }
@@ -212,6 +211,25 @@ impl SkillLibrary {
             content,
         })
     }
+
+    fn load_prompt_fragment(&self, name: &str) -> Result<String> {
+        validate_skill_name(name)?;
+        let path = self
+            .roots
+            .iter()
+            .map(|root| root.join("prompts").join(format!("{name}.md")))
+            .find(|path| path.exists())
+            .ok_or_else(|| anyhow!("prompt fragment {name} was not found"))?;
+
+        fs::read_to_string(&path)
+            .map(|content| content.trim().to_owned())
+            .with_context(|| {
+                format!(
+                    "failed to load prompt fragment {name} from {}",
+                    path.display()
+                )
+            })
+    }
 }
 
 fn called_skill_names(text: &str) -> Vec<String> {
@@ -239,6 +257,73 @@ fn called_skill_names(text: &str) -> Vec<String> {
     }
 
     names.into_iter().collect()
+}
+
+fn called_file_paths(text: &str) -> Vec<String> {
+    let mut paths = BTreeSet::new();
+    let mut chars = text.char_indices().peekable();
+
+    while let Some((_, character)) = chars.next() {
+        if character != '@' {
+            continue;
+        }
+
+        let mut path = String::new();
+        while let Some((_, next)) = chars.peek() {
+            if next.is_whitespace() {
+                break;
+            }
+            path.push(*next);
+            chars.next();
+        }
+
+        if !path.is_empty() {
+            paths.insert(path);
+        }
+    }
+
+    paths.into_iter().collect()
+}
+
+fn append_referenced_files(prompt: &mut String, user_text: &str) {
+    let files = called_file_paths(user_text);
+    if files.is_empty() {
+        return;
+    }
+
+    prompt.push_str("\n\nReferenced files:\n");
+    for path in files {
+        match read_referenced_file(&path) {
+            Ok(content) => {
+                prompt.push_str(&format!(
+                    "\n<file path=\"{}\">\n{}\n</file>\n",
+                    path, content
+                ));
+            }
+            Err(error) => {
+                prompt.push_str(&format!(
+                    "\n<file path=\"{}\" error=\"{}\" />\n",
+                    path, error
+                ));
+            }
+        }
+    }
+}
+
+fn read_referenced_file(path: &str) -> Result<String> {
+    if path.trim().is_empty() || path.contains("..") || path.starts_with('/') {
+        return Err(anyhow!("invalid file reference"));
+    }
+
+    let metadata = fs::metadata(path).with_context(|| format!("failed to stat @{path}"))?;
+    if !metadata.is_file() {
+        return Err(anyhow!("not a file"));
+    }
+    if metadata.len() > 128 * 1024 {
+        return Err(anyhow!("file is larger than 128 KiB"));
+    }
+
+    fs::read_to_string(path).with_context(|| format!("failed to read @{path}"))
 }
 
 fn skill_description(content: &str) -> String {
@@ -306,10 +391,16 @@ mod tests {
     #[test]
     fn prompt_settings_default_to_girlfriend_mode() {
         let settings = PromptSettings::default();
+        let prompts = SkillLibrary::default();
         assert!(!settings.caveman_mode);
         assert!(!settings.dsl_mode);
         assert!(settings.girlfriend_mode);
-        assert!(settings.instructions().contains("Girlfriend mode"));
+        assert!(
+            settings
+                .instructions(&prompts)
+                .unwrap()
+                .contains("Girlfriend mode")
+        );
     }
 
     #[test]
@@ -320,7 +411,9 @@ mod tests {
             ..PromptSettings::default()
         };
 
-        assert!(settings.instructions().contains("intent:"));
-        assert!(settings.instructions().contains("next:"));
+        let prompts = SkillLibrary::default();
+        let instructions = settings.instructions(&prompts).unwrap();
+        assert!(instructions.contains("intent:"));
+        assert!(instructions.contains("next:"));
     }
 }

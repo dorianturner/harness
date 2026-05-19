@@ -75,6 +75,7 @@ Useful commands inside the TUI:
 /options    toggle prompt modes
 /skills     list Markdown skills
 /run        run a command inside nix develop
+/access     require or disable confirmation for tools
 /load       load an autosaved conversation
 /delete     delete an old conversation
 /new        start a fresh conversation
@@ -127,7 +128,6 @@ Harness ships with built-in Markdown skills for:
 ```text
 nix
 rust
-scala
 ```
 
 Use a skill by mentioning it in a prompt:
@@ -153,6 +153,8 @@ my-project/
 
 Skill files are plain Markdown. The first `Description:` line is shown in `/skills`.
 
+Harness also loads internal prompt fragments from `skills/prompts/`. These files hold the base system prompt and `/options` mode instructions. They are not shown in `/skills`, but project-local files with the same names can override them.
+
 Example:
 
 ```markdown
@@ -169,6 +171,47 @@ Then use:
 ```text
 $backend update the request parser
 ```
+
+## File References
+
+Type `@` in the prompt to fuzzy-find project files. Accept a suggestion with `Tab` or `Enter`.
+
+Example:
+
+```text
+explain @src/main.rs
+```
+
+Harness expands the reference into model context by reading the file from the project where you launched the TUI.
+
+## Tool Access
+
+Harness can run commands and write files through typed tool requests. By default, it asks for confirmation before doing either.
+
+Use:
+
+```text
+/access
+```
+
+The menu has separate toggles for command runs and file writes. You can also set them directly:
+
+```text
+/access run on
+/access run off
+/access write on
+/access write off
+/access all on
+/access all off
+```
+
+When confirmation is enabled, tool requests show a confirmation panel:
+
+```text
+Enter approves | Esc denies
+```
+
+Model-initiated file writes use Harness tool blocks internally and are confirmed before execution unless confirmation is disabled.
 
 ## Conversations
 
