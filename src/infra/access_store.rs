@@ -38,7 +38,8 @@ impl AccessSettings {
             crate::core::events::ToolRequest::RunCommand { .. } => {
                 self.require_command_confirmation
             }
-            crate::core::events::ToolRequest::WriteFile { .. } => {
+            crate::core::events::ToolRequest::WriteFile { .. }
+            | crate::core::events::ToolRequest::ApplyPatch { .. } => {
                 self.require_file_write_confirmation
             }
         }

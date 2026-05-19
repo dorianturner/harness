@@ -74,6 +74,9 @@ enum Panel {
     Options {
         selected: usize,
     },
+    OptionNumber {
+        input: String,
+    },
     Access {
         selected: usize,
     },
@@ -122,6 +125,8 @@ impl TuiApp {
             | Event::ConversationLoaded { .. }
             | Event::ToolRunFinished { .. }
             | Event::ToolRunFailed { .. }
+            | Event::ToolPatchFinished { .. }
+            | Event::ToolPatchFailed { .. }
                 if self.follow_conversation =>
             {
                 self.scroll_conversation_to_bottom();
@@ -320,6 +325,28 @@ impl TuiApp {
                     });
                 }
             }
+            "/diff" => {
+                let prompt = if argument.is_empty() {
+                    "@diff\n\nReview the current changes.".to_owned()
+                } else {
+                    format!("@diff\n\n{argument}")
+                };
+                self.bus.send(Event::UserPromptSubmitted { text: prompt });
+            }
+            "/goal" => {
+                if argument.is_empty() {
+                    self.bus.send(Event::CommandFailed {
+                        error: "usage: /goal <goal>".to_owned(),
+                    });
+                } else {
+                    self.bus.send(Event::UserPromptSubmitted {
+                        text: format!("GOAL:\n{argument}\n\nUse the goal loop: plan, attempt with tools, evaluate completion, continue until complete."),
+                    });
+                }
+            }
+            "/compact" => {
+                self.bus.send(Event::ConversationCompactRequested);
+            }
             "/run" => {
                 if argument.is_empty() {
                     self.bus.send(Event::CommandFailed {
@@ -420,6 +447,9 @@ impl TuiApp {
                 Some(Panel::ProviderApiKey { input, .. }) => {
                     input.pop();
                 }
+                Some(Panel::OptionNumber { input }) => {
+                    input.pop();
+                }
                 _ => {}
             },
             InputEvent::Character(character) => match &mut self.panel {
@@ -431,6 +461,9 @@ impl TuiApp {
                     }
                 }
                 Some(Panel::ProviderApiKey { input, .. }) => {
+                    input.push(character);
+                }
+                Some(Panel::OptionNumber { input }) if character.is_ascii_digit() => {
                     input.push(character);
                 }
                 Some(Panel::LoadMenu { names, selected }) if character.is_ascii_digit() => {
@@ -482,8 +515,21 @@ impl TuiApp {
                     self.panel = Some(Panel::Access { selected });
                 }
                 Some(Panel::Options { selected }) => {
-                    self.toggle_option(selected);
-                    self.panel = Some(Panel::Options { selected });
+                    if selected == AUTOCOMPACT_OPTION_INDEX {
+                        self.panel = Some(Panel::OptionNumber {
+                            input: self
+                                .state
+                                .prompt_settings
+                                .autocompact_threshold_chars
+                                .to_string(),
+                        });
+                    } else {
+                        self.toggle_option(selected);
+                        self.panel = Some(Panel::Options { selected });
+                    }
+                }
+                Some(Panel::OptionNumber { input }) => {
+                    self.save_autocompact_threshold(input);
                 }
                 Some(Panel::ConfirmTool { id, request, .. }) => {
                     self.bus.send(Event::ToolApproved { id, request });
@@ -590,6 +636,7 @@ impl TuiApp {
             Panel::DeleteMenu { names, selected } => self.delete_menu_lines(names, *selected),
             Panel::Skills { skills } => self.skills_lines(skills),
             Panel::Options { selected } => self.options_lines(*selected),
+            Panel::OptionNumber { input } => self.option_number_lines(input),
             Panel::Access { selected } => self.access_lines(*selected),
             Panel::ConfirmTool {
                 request, reason, ..
@@ -811,10 +858,16 @@ impl TuiApp {
 
         for (index, option) in option_rows(&self.state.prompt_settings).iter().enumerate() {
             let marker = if index == selected { ">" } else { " " };
-            let circle = if option.enabled { "●" } else { "○" };
+            let indicator = option.value.clone().unwrap_or_else(|| {
+                if option.enabled {
+                    "●".to_owned()
+                } else {
+                    "○".to_owned()
+                }
+            });
             lines.push(Line::from(vec![
                 Span::styled(
-                    format!("{marker} {circle} {}", option.label),
+                    format!("{marker} {indicator} {}", option.label),
                     Style::default()
                         .fg(if index == selected {
                             Color::Yellow
@@ -829,9 +882,32 @@ impl TuiApp {
 
         lines.push(Line::from(""));
         lines.push(Line::from(
-            "Use Up/Down or number keys | Enter toggles | Esc closes",
+            "Use Up/Down or number keys | Enter toggles/edits | Esc closes",
         ));
         lines
+    }
+
+    fn option_number_lines(&self, input: &str) -> Vec<Line<'static>> {
+        vec![
+            Line::from(vec![Span::styled(
+                "Autocompact Threshold",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )]),
+            Line::from(""),
+            Line::from(
+                "Approximate character count before older conversation turns are folded into prompt DSL.",
+            ),
+            Line::from("Use 0 to disable automatic compaction."),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("chars: ", Style::default().fg(Color::Cyan)),
+                Span::styled(input.to_owned(), Style::default().fg(Color::White)),
+            ]),
+            Line::from(""),
+            Line::from("Enter saves | Esc cancels | Ctrl-C quits"),
+        ]
     }
 
     fn access_lines(&self, selected: usize) -> Vec<Line<'static>> {
@@ -886,13 +962,17 @@ impl TuiApp {
 
         match request {
             ToolRequest::RunCommand { command } => {
-                lines.push(Line::from("Run command in nix develop:"));
+                lines.push(Line::from("Run command:"));
                 lines.push(Line::from(command.clone()));
             }
             ToolRequest::WriteFile { path, content } => {
                 lines.push(Line::from("Write file:"));
                 lines.push(Line::from(path.clone()));
                 lines.push(Line::from(format!("{} bytes", content.len())));
+            }
+            ToolRequest::ApplyPatch { patch } => {
+                lines.push(Line::from("Apply patch:"));
+                lines.push(Line::from(format!("{} bytes", patch.len())));
             }
         }
 
@@ -983,12 +1063,29 @@ impl TuiApp {
                 settings.girlfriend_mode =
                     parse_option_toggle(parts.next(), settings.girlfriend_mode);
             }
+            "compact" | "autocompact" => {
+                let Some(value) = parts.next() else {
+                    self.bus.send(Event::PromptSettingsFailed {
+                        error: "usage: /options compact <chars>".to_owned(),
+                    });
+                    return;
+                };
+
+                let Ok(threshold) = value.parse::<usize>() else {
+                    self.bus.send(Event::PromptSettingsFailed {
+                        error: "autocompact threshold must be a number".to_owned(),
+                    });
+                    return;
+                };
+
+                settings.autocompact_threshold_chars = threshold;
+            }
             "reset" => {
                 settings = PromptSettings::default();
             }
             _ => {
                 self.bus.send(Event::PromptSettingsFailed {
-                    error: "usage: /options or /options <caveman|dsl|girlfriend> [on|off|toggle]"
+                    error: "usage: /options or /options <caveman|dsl|girlfriend> [on|off|toggle] or /options compact <chars>"
                         .to_owned(),
                 });
                 return;
@@ -1092,6 +1189,34 @@ impl TuiApp {
         }
     }
 
+    fn save_autocompact_threshold(&mut self, input: String) {
+        let threshold = match input.trim().parse::<usize>() {
+            Ok(threshold) => threshold,
+            Err(_) => {
+                self.bus.send(Event::PromptSettingsFailed {
+                    error: "autocompact threshold must be a number".to_owned(),
+                });
+                self.panel = Some(Panel::Options {
+                    selected: AUTOCOMPACT_OPTION_INDEX,
+                });
+                return;
+            }
+        };
+
+        let mut settings = self.state.prompt_settings.clone();
+        settings.autocompact_threshold_chars = threshold;
+        match save_prompt_settings(&settings) {
+            Ok(()) => {
+                self.bus.send(Event::PromptSettingsUpdated { settings });
+            }
+            Err(error) => {
+                self.bus.send(Event::PromptSettingsFailed {
+                    error: error.to_string(),
+                });
+            }
+        }
+    }
+
     fn toggle_access_option(&mut self, selected: usize) {
         let mut settings = self.state.access_settings.clone();
 
@@ -1171,7 +1296,9 @@ impl TuiApp {
             | Event::ModelStreamInterrupted
             | Event::ConversationCleared
             | Event::ToolRunFinished { .. }
-            | Event::ToolRunFailed { .. } => {
+            | Event::ToolRunFailed { .. }
+            | Event::ToolPatchFinished { .. }
+            | Event::ToolPatchFailed { .. } => {
                 self.autosave_current_conversation();
             }
             _ => {}
@@ -1243,8 +1370,16 @@ impl TuiApp {
                 Style::default().fg(Color::Cyan),
             ),
             Span::raw(format!(
-                " | session: {} | in: {} out: {} | ",
-                self.conversation_name, self.state.input_tokens, self.state.output_tokens
+                " | session: {} | last: {}/{} tok ${:.4} | total: {}/{} tok ${:.4} | next in: {} tok ${:.4} | ",
+                self.conversation_name,
+                self.state.input_tokens,
+                self.state.output_tokens,
+                self.state.last_request_cost_usd,
+                self.state.total_input_tokens,
+                self.state.total_output_tokens,
+                self.state.total_cost_usd,
+                self.state.estimated_next_input_tokens,
+                self.state.estimated_next_input_cost_usd
             )),
             Span::styled("/help", Style::default().fg(Color::Yellow)),
         ];
@@ -1587,15 +1722,28 @@ impl TuiApp {
             return Vec::new();
         };
 
-        project_files()
-            .into_iter()
-            .filter(|path| fuzzy_match(path, &query))
-            .take(8)
-            .map(|path| AutocompleteSuggestion {
-                insert_text: path,
-                description: "file reference".to_owned(),
-            })
-            .collect()
+        let mut suggestions = Vec::new();
+
+        if fuzzy_match("diff", &query) {
+            suggestions.push(AutocompleteSuggestion {
+                insert_text: "diff".to_owned(),
+                description: "current git diff".to_owned(),
+            });
+        }
+
+        suggestions.extend(
+            project_files()
+                .into_iter()
+                .filter(|path| fuzzy_match(path, &query))
+                .take(8)
+                .map(|path| AutocompleteSuggestion {
+                    insert_text: path,
+                    description: "file reference".to_owned(),
+                }),
+        );
+
+        suggestions.truncate(8);
+        suggestions
     }
 }
 
@@ -1603,6 +1751,7 @@ struct OptionRow {
     label: &'static str,
     description: &'static str,
     enabled: bool,
+    value: Option<String>,
 }
 
 struct AccessRow {
@@ -1611,35 +1760,46 @@ struct AccessRow {
     enabled: bool,
 }
 
-fn option_rows(settings: &PromptSettings) -> [OptionRow; 3] {
+const AUTOCOMPACT_OPTION_INDEX: usize = 3;
+
+fn option_rows(settings: &PromptSettings) -> [OptionRow; 4] {
     [
         OptionRow {
             label: "Caveman",
             description: "short simple English for token thrift",
             enabled: settings.caveman_mode,
+            value: None,
         },
         OptionRow {
             label: "DSL",
             description: "prompt-friendly sections like intent:, plan:, next:",
             enabled: settings.dsl_mode,
+            value: None,
         },
         OptionRow {
             label: "Girlfriend",
             description: "warm affectionate support, still technical",
             enabled: settings.girlfriend_mode,
+            value: None,
+        },
+        OptionRow {
+            label: "Autocompact",
+            description: "fold older turns into prompt DSL after this approximate context size",
+            enabled: true,
+            value: Some(format!("{} chars", settings.autocompact_threshold_chars)),
         },
     ]
 }
 
 fn option_count() -> usize {
-    3
+    4
 }
 
 fn access_rows(settings: &AccessSettings) -> [AccessRow; 2] {
     [
         AccessRow {
             label: "Confirm command runs",
-            description: "ask before running shell commands in nix develop",
+            description: "ask before running shell commands",
             enabled: settings.require_command_confirmation,
         },
         AccessRow {

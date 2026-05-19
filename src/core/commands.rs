@@ -31,8 +31,20 @@ pub fn command_definitions() -> &'static [CommandDefinition] {
             description: "Submit a quick by-the-way follow-up prompt.",
         },
         CommandDefinition {
+            name: "/diff",
+            description: "Ask using the current git diff as compact context.",
+        },
+        CommandDefinition {
+            name: "/goal",
+            description: "Start a goal loop where the model plans, attempts, and evaluates.",
+        },
+        CommandDefinition {
+            name: "/compact",
+            description: "Immediately compact internal conversation context.",
+        },
+        CommandDefinition {
             name: "/run",
-            description: "Run a shell command inside nix develop.",
+            description: "Run a shell command, using nix develop only when flake.nix is known.",
         },
         CommandDefinition {
             name: "/skills",

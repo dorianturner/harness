@@ -45,9 +45,10 @@ harness
 
 Harness uses the directory where you launch it as the working project. Commands run with `/run` execute from that directory.
 
-For reproducible command execution, the target project should usually have a top-level `flake.nix` with a dev shell. For example, in a Scala project:
+For reproducible command execution, tell Harness about a top-level `flake.nix` before asking it to run commands. When `flake.nix` is present in conversation context, command tools run through `nix develop`; otherwise they run through a plain shell. For example, in a Scala project:
 
 ```text
+/btw this project has a flake.nix
 /run sbt test
 ```
 
@@ -57,7 +58,13 @@ internally runs:
 nix develop -c sh -lc "sbt test"
 ```
 
-So `sbt`, the JDK, and other tools should be provided by that project’s Nix dev shell.
+If the conversation has not established `flake.nix`, Harness runs the command as:
+
+```bash
+sh -lc "sbt test"
+```
+
+So `sbt`, the JDK, and other tools should either be available in your shell or provided by the project’s Nix dev shell once `flake.nix` is known.
 
 ## First Run
 
@@ -74,7 +81,10 @@ Useful commands inside the TUI:
 /provider   choose provider, model, and API key
 /options    toggle prompt modes
 /skills     list Markdown skills
-/run        run a command inside nix develop
+/diff       ask using the current git diff as compact context
+/goal       run a bounded plan/attempt/evaluate loop
+/compact    immediately compact internal conversation context
+/run        run a command; uses nix develop only when flake.nix is known
 /access     require or disable confirmation for tools
 /load       load an autosaved conversation
 /delete     delete an old conversation
@@ -97,6 +107,24 @@ Provider settings are stored under:
 ~/.config/harness/provider.json
 ```
 
+The status bar shows last request tokens/cost, cumulative tokens/cost, and an estimated next input cost. OpenAI estimates use the published per-million-token prices for the selected model family; mock/local providers are treated as zero-cost.
+
+## Goal Mode
+
+Use:
+
+```text
+/goal fix the failing tests
+```
+
+Harness asks the model to iterate:
+
+```text
+plan -> attempt -> evaluate
+```
+
+Tool results are fed back into the goal loop until the model emits `goal_status: complete` or `goal_status: blocked`, with a bounded iteration guard.
+
 ## Prompt Options
 
 Use:
@@ -113,7 +141,16 @@ Current modes:
 Caveman      short simple English
 DSL          structured prompt-friendly sections
 Girlfriend   warm supportive tone, still technical and non-sexual
+Autocompact  context size where older turns fold into prompt DSL
 ```
+
+Autocompact defaults to `24000` approximate characters. Set it from the menu, or directly:
+
+```text
+/options compact 32000
+```
+
+Use `0` to disable automatic compaction.
 
 Options are stored under:
 
@@ -128,18 +165,14 @@ Harness ships with built-in Markdown skills for:
 ```text
 nix
 rust
+diff
+token
 ```
 
 Use a skill by mentioning it in a prompt:
 
 ```text
-$scala how should I run tests here?
-```
-
-or:
-
-```text
-/skill scala how should I run tests here?
+$diff review the current changes
 ```
 
 To add project-local skills, create a `skills/` directory in the project where you run Harness:
@@ -184,9 +217,21 @@ explain @src/main.rs
 
 Harness expands the reference into model context by reading the file from the project where you launched the TUI.
 
+Use `@diff` to include the current staged and unstaged git diff as compact context:
+
+```text
+@diff review these changes for bugs
+```
+
+You can also use:
+
+```text
+/diff review these changes for bugs
+```
+
 ## Tool Access
 
-Harness can run commands and write files through typed tool requests. By default, it asks for confirmation before doing either.
+Harness can run commands, write files, and apply unified diffs through typed tool requests. By default, it asks for confirmation before doing either command execution or file-changing work.
 
 Use:
 
@@ -271,4 +316,4 @@ nix profile upgrade harness
 
 ## Important Note On Command Execution
 
-Harness currently runs `/run` commands through `nix develop`, which gives a reproducible lightweight environment. A Nix dev shell is not a security sandbox. Treat commands as running on your machine from the current project directory.
+Harness runs `/run` commands from the current project directory. It uses `nix develop` only when the conversation context shows that `flake.nix` exists; otherwise it uses `sh -lc`. A Nix dev shell is not a security sandbox. Treat commands as running on your machine.

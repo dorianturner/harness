@@ -6,6 +6,22 @@ pub struct CommandOutput {
     pub exit_code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
+    pub environment: CommandEnvironment,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CommandEnvironment {
+    NixDevelop,
+    PlainShell,
+}
+
+impl CommandEnvironment {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::NixDevelop => "nix develop",
+            Self::PlainShell => "shell",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -22,31 +38,46 @@ impl Default for NixShellRunner {
 }
 
 impl NixShellRunner {
-    pub async fn run(&self, command: &str) -> Result<CommandOutput> {
+    pub async fn run(
+        &self,
+        command: &str,
+        environment: CommandEnvironment,
+    ) -> Result<CommandOutput> {
         validate_command(command)?;
 
-        let output = tokio::time::timeout(self.timeout, self.spawn(command))
+        let output = tokio::time::timeout(self.timeout, self.spawn(command, environment))
             .await
             .map_err(|_| anyhow!("command timed out after {} seconds", self.timeout.as_secs()))??;
 
         Ok(output)
     }
 
-    async fn spawn(&self, command: &str) -> Result<CommandOutput> {
-        let output = Command::new("nix")
-            .arg("develop")
-            .arg("-c")
-            .arg("sh")
-            .arg("-lc")
-            .arg(command)
-            .output()
-            .await
-            .with_context(|| format!("failed to run command in nix develop: {command}"))?;
+    async fn spawn(&self, command: &str, environment: CommandEnvironment) -> Result<CommandOutput> {
+        let mut process = match environment {
+            CommandEnvironment::NixDevelop => {
+                let mut process = Command::new("nix");
+                process.arg("develop").arg("-c").arg("sh").arg("-lc");
+                process
+            }
+            CommandEnvironment::PlainShell => {
+                let mut process = Command::new("sh");
+                process.arg("-lc");
+                process
+            }
+        };
+
+        let output = process.arg(command).output().await.with_context(|| {
+            format!(
+                "failed to run command in {}: {command}",
+                environment.label()
+            )
+        })?;
 
         Ok(CommandOutput {
             exit_code: output.status.code(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            environment,
         })
     }
 }

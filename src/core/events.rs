@@ -6,6 +6,7 @@ use crate::infra::access_store::AccessSettings;
 pub enum ToolRequest {
     RunCommand { command: String },
     WriteFile { path: String, content: String },
+    ApplyPatch { patch: String },
 }
 
 #[derive(Clone)]
@@ -34,12 +35,20 @@ pub enum Event {
     ConversationDeleted {
         name: String,
     },
+    ConversationCompactRequested,
+    ConversationCompacted {
+        compacted_turns: usize,
+        remaining_turns: usize,
+    },
     ConversationPersistenceFailed {
         error: String,
     },
     UsageUpdated {
         input_tokens: usize,
         output_tokens: usize,
+    },
+    RequestEstimated {
+        input_tokens: usize,
     },
     ProviderConfigureRequested {
         provider_id: String,
@@ -87,6 +96,7 @@ pub enum Event {
     },
     ToolRunFinished {
         command: String,
+        environment: String,
         exit_code: Option<i32>,
         stdout: String,
         stderr: String,
@@ -105,6 +115,13 @@ pub enum Event {
     },
     ToolWriteFailed {
         path: String,
+        error: String,
+    },
+    ToolPatchStarted,
+    ToolPatchFinished {
+        changed_files: usize,
+    },
+    ToolPatchFailed {
         error: String,
     },
     QuitRequested,

@@ -1,9 +1,11 @@
-use std::{collections::BTreeSet, fs, path::PathBuf};
+use std::{collections::BTreeSet, fs, path::PathBuf, process::Command};
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 
 use crate::core::model::{MessageRole, ModelMessage, ModelRequest};
+use crate::core::project::ProjectContext;
+use crate::core::state::ConversationItem;
 use crate::infra::prompt_store::load_prompt_settings;
 
 #[derive(Clone, Debug)]
@@ -22,11 +24,31 @@ impl Default for ContextEngine {
 }
 
 impl ContextEngine {
-    pub fn build_request(&self, user_text: String) -> Result<ModelRequest> {
+    #[cfg(test)]
+    fn with_settings(settings: PromptSettings) -> Self {
+        Self {
+            skills: SkillLibrary::default(),
+            settings,
+        }
+    }
+
+    pub fn build_request(
+        &self,
+        user_text: String,
+        compacted_context: &str,
+        recent_history: &[ConversationItem],
+    ) -> Result<ModelRequest> {
         let mut messages = vec![ModelMessage {
             role: MessageRole::System,
-            content: self.system_prompt(&user_text)?,
+            content: self.system_prompt(&user_text, compacted_context)?,
         }];
+
+        for item in recent_history {
+            messages.push(ModelMessage {
+                role: item.role.clone(),
+                content: item.content.clone(),
+            });
+        }
 
         messages.push(ModelMessage {
             role: MessageRole::User,
@@ -36,11 +58,20 @@ impl ContextEngine {
         Ok(ModelRequest { messages })
     }
 
-    fn system_prompt(&self, user_text: &str) -> Result<String> {
+    fn system_prompt(&self, user_text: &str, compacted_context: &str) -> Result<String> {
         let called_skills = self.skills.load_called_skills(user_text)?;
         let mut prompt = self.skills.load_prompt_fragment("system")?;
-        prompt.push_str("\n\nResponse style settings:\n");
+        prompt.push_str("\n\nEnabled prompt skills:\n");
         prompt.push_str(&self.settings.instructions(&self.skills)?);
+        prompt.push_str("\n\nDiscovered project context:\n");
+        prompt.push_str(&ProjectContext::discover().to_prompt_dsl());
+
+        if !compacted_context.trim().is_empty() {
+            prompt.push_str("\n\nCompacted conversation history:\n");
+            prompt.push_str(compacted_context.trim());
+        }
+
+        append_referenced_diff(&mut prompt, user_text);
 
         if called_skills.is_empty() {
             append_referenced_files(&mut prompt, user_text);
@@ -67,6 +98,7 @@ pub struct PromptSettings {
     pub caveman_mode: bool,
     pub dsl_mode: bool,
     pub girlfriend_mode: bool,
+    pub autocompact_threshold_chars: usize,
 }
 
 impl Default for PromptSettings {
@@ -75,24 +107,26 @@ impl Default for PromptSettings {
             caveman_mode: false,
             dsl_mode: false,
             girlfriend_mode: true,
+            autocompact_threshold_chars: 24_000,
         }
     }
 }
 
 impl PromptSettings {
     pub fn instructions(&self, prompts: &SkillLibrary) -> Result<String> {
-        let mut instructions = prompts.load_prompt_fragment("default-response")?;
-
+        let mut instructions = String::new();
         for name in self.enabled_prompt_fragments() {
-            instructions.push_str("\n\n");
-            instructions.push_str(&prompts.load_prompt_fragment(name)?);
+            let content = prompts.load_prompt_fragment(name)?;
+            instructions.push_str(&format!(
+                "\n<prompt-skill name=\"{name}\">\n{content}\n</prompt-skill>\n"
+            ));
         }
 
         Ok(instructions)
     }
 
     fn enabled_prompt_fragments(&self) -> Vec<&'static str> {
-        let mut names = Vec::new();
+        let mut names = vec!["default-response"];
 
         if self.caveman_mode {
             names.push("caveman-mode");
@@ -277,12 +311,88 @@ fn called_file_paths(text: &str) -> Vec<String> {
             chars.next();
         }
 
-        if !path.is_empty() {
+        if !path.is_empty() && path != "diff" && path != "gitdiff" {
             paths.insert(path);
         }
     }
 
     paths.into_iter().collect()
+}
+
+fn references_diff(text: &str) -> bool {
+    text.split_whitespace()
+        .any(|token| matches!(token, "@diff" | "@gitdiff"))
+}
+
+fn append_referenced_diff(prompt: &mut String, user_text: &str) {
+    if !references_diff(user_text) {
+        return;
+    }
+
+    prompt.push_str("\n\nReferenced git diff:\n");
+    match repository_diff() {
+        Ok(diff) if diff.trim().is_empty() => {
+            prompt.push_str("\n<git-diff empty=\"true\" />\n");
+        }
+        Ok(diff) => {
+            prompt.push_str("\n<git-diff>\n");
+            prompt.push_str(&truncate_chars(&diff, 64 * 1024));
+            prompt.push_str("\n</git-diff>\n");
+        }
+        Err(error) => {
+            prompt.push_str(&format!("\n<git-diff error=\"{}\" />\n", error));
+        }
+    }
+}
+
+fn repository_diff() -> Result<String> {
+    let unstaged = git_output(["diff", "--", "."])?;
+    let staged = git_output(["diff", "--staged", "--", "."])?;
+
+    let mut diff = String::new();
+    if !staged.trim().is_empty() {
+        diff.push_str("# staged diff\n");
+        diff.push_str(&staged);
+        diff.push('\n');
+    }
+
+    if !unstaged.trim().is_empty() {
+        diff.push_str("# unstaged diff\n");
+        diff.push_str(&unstaged);
+    }
+
+    Ok(diff)
+}
+
+fn git_output<const N: usize>(args: [&str; N]) -> Result<String> {
+    let output = Command::new("git")
+        .args(args)
+        .output()
+        .context("failed to run git")?;
+
+    if !output.status.success() {
+        return Err(anyhow!(
+            "git exited with status {}: {}",
+            output
+                .status
+                .code()
+                .map(|code| code.to_string())
+                .unwrap_or_else(|| "unknown".to_owned()),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+
+    let mut truncated = text.chars().take(max_chars).collect::<String>();
+    truncated.push_str("\n[diff truncated]");
+    truncated
 }
 
 fn append_referenced_files(prompt: &mut String, user_text: &str) {
@@ -395,12 +505,11 @@ mod tests {
         assert!(!settings.caveman_mode);
         assert!(!settings.dsl_mode);
         assert!(settings.girlfriend_mode);
-        assert!(
-            settings
-                .instructions(&prompts)
-                .unwrap()
-                .contains("Girlfriend mode")
-        );
+        let instructions = settings.instructions(&prompts).unwrap();
+        assert!(instructions.contains("prompt-skill name=\"default-response\""));
+        assert!(instructions.contains("prompt-skill name=\"girlfriend-mode\""));
+        assert!(instructions.contains("Girlfriend mode"));
+        assert!(!instructions.contains("prompt-skill name=\"caveman-mode\""));
     }
 
     #[test]
@@ -413,7 +522,85 @@ mod tests {
 
         let prompts = SkillLibrary::default();
         let instructions = settings.instructions(&prompts).unwrap();
+        assert!(instructions.contains("prompt-skill name=\"dsl-mode\""));
         assert!(instructions.contains("intent:"));
         assert!(instructions.contains("next:"));
+    }
+
+    #[test]
+    fn caveman_mode_is_included_in_provider_system_prompt_when_enabled() {
+        let engine = ContextEngine::with_settings(PromptSettings {
+            caveman_mode: true,
+            dsl_mode: false,
+            girlfriend_mode: false,
+            ..PromptSettings::default()
+        });
+
+        let request = engine
+            .build_request("answer simply".to_owned(), "", &[])
+            .unwrap();
+
+        assert!(
+            request.messages[0]
+                .content
+                .contains("prompt-skill name=\"caveman-mode\"")
+        );
+        assert!(request.messages[0].content.contains("short simple words"));
+        assert!(
+            !request.messages[0]
+                .content
+                .contains("prompt-skill name=\"girlfriend-mode\"")
+        );
+    }
+
+    #[test]
+    fn prompt_skill_combination_reflects_enabled_options() {
+        let engine = ContextEngine::with_settings(PromptSettings {
+            caveman_mode: true,
+            dsl_mode: true,
+            girlfriend_mode: true,
+            ..PromptSettings::default()
+        });
+
+        let request = engine
+            .build_request("shape this".to_owned(), "", &[])
+            .unwrap();
+        let system = &request.messages[0].content;
+
+        assert!(system.contains("prompt-skill name=\"default-response\""));
+        assert!(system.contains("prompt-skill name=\"caveman-mode\""));
+        assert!(system.contains("prompt-skill name=\"dsl-mode\""));
+        assert!(system.contains("prompt-skill name=\"girlfriend-mode\""));
+    }
+
+    #[test]
+    fn request_includes_compacted_context_and_recent_history() {
+        let engine = ContextEngine::default();
+        let request = engine
+            .build_request(
+                "continue".to_owned(),
+                "conversation_context:\n  fact: prior decision",
+                &[ConversationItem {
+                    role: MessageRole::Assistant,
+                    content: "recent answer".to_owned(),
+                }],
+            )
+            .unwrap();
+
+        assert!(request.messages[0].content.contains("prior decision"));
+        assert_eq!(request.messages[1].content, "recent answer");
+        assert_eq!(request.messages[2].content, "continue");
+    }
+
+    #[test]
+    fn diff_reference_is_not_treated_as_file_reference() {
+        assert!(called_file_paths("@diff review").is_empty());
+        assert_eq!(called_file_paths("@src/main.rs @diff"), vec!["src/main.rs"]);
+    }
+
+    #[test]
+    fn invalid_skill_names_are_rejected() {
+        assert!(validate_skill_name("../secret").is_err());
+        assert!(validate_skill_name("safe-name_1").is_ok());
     }
 }
