@@ -1,4 +1,5 @@
-use crate::core::context::PromptSettings;
+use crate::core::context::{ContextReport, PromptSettings};
+use crate::core::facts::ConversationFacts;
 use crate::core::state::{ConversationItem, ConversationUsageStats};
 use crate::infra::access_store::AccessSettings;
 
@@ -14,6 +15,9 @@ pub enum ToolRequest {
     },
     ApplyPatch {
         patch: String,
+    },
+    RollbackLastChange {
+        summary: String,
     },
 }
 
@@ -60,7 +64,9 @@ pub enum Event {
     ModelTokenReceived {
         token: String,
     },
-    ModelStreamFinished,
+    ModelStreamFinished {
+        tool_request_count: usize,
+    },
     ModelStreamFailed {
         error: String,
     },
@@ -72,6 +78,7 @@ pub enum Event {
         items: Vec<ConversationItem>,
         usage: ConversationUsageStats,
         usage_available: bool,
+        facts: ConversationFacts,
     },
     ConversationSaved {
         name: String,
@@ -87,6 +94,16 @@ pub enum Event {
     ConversationPersistenceFailed {
         error: String,
     },
+    RollbackRequested,
+    RollbackStarted {
+        summary: String,
+    },
+    RollbackFinished {
+        summary: String,
+    },
+    RollbackFailed {
+        error: String,
+    },
     UsageUpdated {
         input_tokens: usize,
         output_tokens: usize,
@@ -95,6 +112,7 @@ pub enum Event {
         input_tokens: usize,
         input_chars: usize,
         max_context_chars: usize,
+        report: ContextReport,
     },
     ProviderConfigureRequested {
         provider_id: String,

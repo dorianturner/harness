@@ -15,7 +15,9 @@ use ratatui::{
 use ratatui_markdown::{markdown::MarkdownRenderer, theme::ThemeConfig};
 
 use crate::core::commands::command_definitions;
-use crate::core::context::{PromptSettings, SkillSummary, default_skill_library};
+use crate::core::context::{
+    BudgetPreset, ContextEngine, PromptSettings, SkillSummary, default_skill_library,
+};
 use crate::core::events::{CommandPurpose, Event, ToolRequest};
 use crate::core::model::MessageRole;
 use crate::core::state::AppState;
@@ -91,6 +93,7 @@ enum Panel {
         selected: usize,
     },
     Stats,
+    Context,
     ConfirmTool {
         id: u64,
         request: ToolRequest,
@@ -137,7 +140,7 @@ impl TuiApp {
             Event::UserPromptSubmitted { .. }
             | Event::ModelStreamStarted
             | Event::ModelTokenReceived { .. }
-            | Event::ModelStreamFinished
+            | Event::ModelStreamFinished { .. }
             | Event::ModelStreamFailed { .. }
             | Event::ConversationCleared
             | Event::ConversationLoaded { .. }
@@ -376,6 +379,9 @@ impl TuiApp {
             "/compact" => {
                 self.bus.send(Event::ConversationCompactRequested);
             }
+            "/rollback" => {
+                self.bus.send(Event::RollbackRequested);
+            }
             "/run" => {
                 if argument.is_empty() {
                     self.bus.send(Event::CommandFailed {
@@ -390,6 +396,9 @@ impl TuiApp {
             }
             "/stats" => {
                 self.panel = Some(Panel::Stats);
+            }
+            "/context" => {
+                self.panel = Some(Panel::Context);
             }
             "/skills" => {
                 self.open_skills_panel();
@@ -547,6 +556,7 @@ impl TuiApp {
                 Some(Panel::Help) => {}
                 Some(Panel::Skills { .. }) => {}
                 Some(Panel::Stats) => {}
+                Some(Panel::Context) => {}
                 Some(Panel::Access { selected }) => {
                     self.toggle_access_option(selected);
                     self.panel = Some(Panel::Access { selected });
@@ -683,6 +693,7 @@ impl TuiApp {
             Panel::OptionNumber { input, kind } => self.option_number_lines(input, *kind),
             Panel::Access { selected } => self.access_lines(*selected),
             Panel::Stats => self.stats_lines(),
+            Panel::Context => self.context_lines(),
             Panel::ConfirmTool {
                 request, reason, ..
             } => self.confirm_tool_lines(request, reason),
@@ -1029,7 +1040,7 @@ impl TuiApp {
             (self.state.estimated_next_input_chars * 100 / self.state.max_context_chars).min(999)
         };
         let budget_hint = if self.state.estimated_next_input_chars > self.state.max_context_chars
-            && !self.state.prompt_settings.cheap_mode
+            && self.state.prompt_settings.effective_budget_preset() != BudgetPreset::Cheap
         {
             "cheap mode recommended"
         } else {
@@ -1073,6 +1084,13 @@ impl TuiApp {
                 self.state.estimated_next_input_tokens, self.state.estimated_next_input_cost_usd
             )),
             Line::from(format!(
+                "budget preset: {}",
+                self.state
+                    .prompt_settings
+                    .effective_budget_preset()
+                    .as_str()
+            )),
+            Line::from(format!(
                 "budget: {} / {} chars ({budget_percent}%) | {budget_hint}",
                 self.state.estimated_next_input_chars, self.state.max_context_chars
             )),
@@ -1096,6 +1114,91 @@ impl TuiApp {
             Line::from(""),
             Line::from("Enter or Esc closes | Ctrl-C quits"),
         ]
+    }
+
+    fn context_lines(&self) -> Vec<Line<'static>> {
+        let preview_prompt = if self.input.trim().is_empty() {
+            "context preview".to_owned()
+        } else {
+            self.input.trim().to_owned()
+        };
+        let report = ContextEngine::default()
+            .preview_context(
+                preview_prompt,
+                "",
+                &self.state.conversation,
+                &self.state.conversation_facts,
+            )
+            .unwrap_or_else(|_| self.state.last_context_report.clone().unwrap_or_default());
+        let budget_percent = if report.max_context_chars == 0 {
+            0
+        } else {
+            (report.input_chars * 100 / report.max_context_chars).min(999)
+        };
+        let facts = &self.state.conversation_facts;
+
+        let mut lines = vec![
+            Line::from(vec![Span::styled(
+                "Context Preview",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )]),
+            Line::from(""),
+            Line::from(format!("budget preset: {}", report.budget_preset.as_str())),
+            Line::from(format!(
+                "estimated input: {} chars / {} tokens",
+                report.input_chars, report.input_tokens
+            )),
+            Line::from(format!(
+                "budget used: {} / {} chars ({budget_percent}%)",
+                report.input_chars, report.max_context_chars
+            )),
+            Line::from(""),
+            Line::from(format!("system prompt: {} chars", report.system_chars)),
+            Line::from(format!("conversation facts: {} chars", report.facts_chars)),
+            Line::from(format!(
+                "compacted context: {} chars",
+                report.compacted_context_chars
+            )),
+            Line::from(format!(
+                "recent turns: {} raw / {} included / {} dropped",
+                report.raw_recent_turns, report.included_recent_turns, report.dropped_recent_turns
+            )),
+            Line::from(""),
+            Line::from(format!(
+                "facts: {} total / {} files / {} commands / {} errors / {} preferences",
+                facts.total_items(),
+                facts.files.len(),
+                facts.commands.len(),
+                facts.errors.len(),
+                facts.preferences.len()
+            )),
+            Line::from("references:"),
+        ];
+
+        if report.references.is_empty() {
+            lines.push(Line::from(
+                "  none; @diff and @file are included only when present in the prompt",
+            ));
+        } else {
+            for reference in report.references {
+                lines.push(Line::from(format!("  - {reference}")));
+            }
+        }
+
+        lines.push(Line::from("loaded skills:"));
+        if report.loaded_skills.is_empty() {
+            lines.push(Line::from("  none"));
+        } else {
+            lines.push(Line::from(format!("  {}", report.loaded_skills.join(", "))));
+        }
+
+        lines.extend([
+            Line::from(""),
+            Line::from("Enter or Esc closes | Ctrl-C quits"),
+        ]);
+        lines
     }
 
     fn confirm_tool_lines(&self, request: &ToolRequest, reason: &str) -> Vec<Line<'static>> {
@@ -1125,6 +1228,10 @@ impl TuiApp {
             ToolRequest::ApplyPatch { patch } => {
                 lines.push(Line::from("Apply patch:"));
                 lines.push(Line::from(format!("{} bytes", patch.len())));
+            }
+            ToolRequest::RollbackLastChange { summary } => {
+                lines.push(Line::from("Rollback last change:"));
+                lines.push(Line::from(summary.clone()));
             }
         }
 
@@ -1219,11 +1326,32 @@ impl TuiApp {
                 let enabled = parse_option_toggle(parts.next(), settings.cheap_mode);
                 settings.cheap_mode = enabled;
                 if enabled {
+                    settings.budget_preset = BudgetPreset::Cheap;
                     settings.caveman_mode = true;
                     settings.dsl_mode = true;
                     settings.girlfriend_mode = false;
                     settings.max_context_chars = 12_000;
+                } else {
+                    settings.budget_preset = BudgetPreset::Balanced;
+                    settings.max_context_chars = 16_000;
                 }
+            }
+            "budget" => {
+                let Some(value) = parts.next() else {
+                    self.bus.send(Event::PromptSettingsFailed {
+                        error: "usage: /options budget <cheap|balanced|thorough>".to_owned(),
+                    });
+                    return;
+                };
+
+                let Some(preset) = parse_budget_preset(value) else {
+                    self.bus.send(Event::PromptSettingsFailed {
+                        error: "budget must be cheap, balanced, or thorough".to_owned(),
+                    });
+                    return;
+                };
+
+                apply_budget_preset(&mut settings, preset);
             }
             "compact" | "autocompact" => {
                 let Some(value) = parts.next() else {
@@ -1267,7 +1395,7 @@ impl TuiApp {
             }
             _ => {
                 self.bus.send(Event::PromptSettingsFailed {
-                    error: "usage: /options or /options <cheap|caveman|dsl|girlfriend> [on|off|toggle] or /options compact <chars> or /options max-context <chars>"
+                    error: "usage: /options or /options budget <cheap|balanced|thorough> or /options <cheap|caveman|dsl|girlfriend> [on|off|toggle] or /options compact <chars> or /options max-context <chars>"
                         .to_owned(),
                 });
                 return;
@@ -1377,13 +1505,12 @@ impl TuiApp {
 
         match selected {
             0 => {
-                settings.cheap_mode = !settings.cheap_mode;
-                if settings.cheap_mode {
-                    settings.caveman_mode = true;
-                    settings.dsl_mode = true;
-                    settings.girlfriend_mode = false;
-                    settings.max_context_chars = 12_000;
-                }
+                let next = match settings.effective_budget_preset() {
+                    BudgetPreset::Cheap => BudgetPreset::Balanced,
+                    BudgetPreset::Balanced => BudgetPreset::Thorough,
+                    BudgetPreset::Thorough => BudgetPreset::Cheap,
+                };
+                apply_budget_preset(&mut settings, next);
             }
             1 => settings.caveman_mode = !settings.caveman_mode,
             2 => settings.dsl_mode = !settings.dsl_mode,
@@ -1467,6 +1594,7 @@ impl TuiApp {
                     items: record.items,
                     usage: record.usage,
                     usage_available: record.usage_available,
+                    facts: record.facts,
                 });
                 self.scroll_conversation_to_bottom();
             }
@@ -1505,6 +1633,7 @@ impl TuiApp {
             items: self.state.conversation.clone(),
             usage: self.state.usage_stats(),
             usage_available: true,
+            facts: self.state.conversation_facts.clone(),
         };
 
         match save_conversation(&self.conversation_name, &record) {
@@ -1527,10 +1656,12 @@ impl TuiApp {
                 self.conversation_name = name.clone();
             }
             Event::UserPromptSubmitted { .. }
-            | Event::ModelStreamFinished
+            | Event::ModelStreamFinished { .. }
             | Event::ModelStreamFailed { .. }
             | Event::ModelStreamInterrupted
             | Event::ConversationCleared
+            | Event::RollbackFinished { .. }
+            | Event::RollbackFailed { .. }
             | Event::ToolRunFinished { .. }
             | Event::ToolRunFailed { .. }
             | Event::ToolPatchFinished { .. }
@@ -2022,10 +2153,10 @@ const MAX_CONTEXT_OPTION_INDEX: usize = 5;
 fn option_rows(settings: &PromptSettings) -> [OptionRow; 6] {
     [
         OptionRow {
-            label: "Cheap",
-            description: "force terse modes and smaller context budget",
-            enabled: settings.cheap_mode,
-            value: None,
+            label: "Budget",
+            description: "cycle cheap/balanced/thorough context presets",
+            enabled: true,
+            value: Some(settings.effective_budget_preset().as_str().to_owned()),
         },
         OptionRow {
             label: "Caveman",
@@ -2108,6 +2239,34 @@ fn parse_option_toggle(value: Option<&str>, current: bool) -> bool {
         Some("off") => false,
         Some("toggle") | None => !current,
         Some(_) => current,
+    }
+}
+
+fn parse_budget_preset(value: &str) -> Option<BudgetPreset> {
+    match value {
+        "cheap" => Some(BudgetPreset::Cheap),
+        "balanced" => Some(BudgetPreset::Balanced),
+        "thorough" => Some(BudgetPreset::Thorough),
+        _ => None,
+    }
+}
+
+fn apply_budget_preset(settings: &mut PromptSettings, preset: BudgetPreset) {
+    settings.budget_preset = preset;
+    settings.cheap_mode = preset == BudgetPreset::Cheap;
+    match preset {
+        BudgetPreset::Cheap => {
+            settings.caveman_mode = true;
+            settings.dsl_mode = true;
+            settings.girlfriend_mode = false;
+            settings.max_context_chars = 12_000;
+        }
+        BudgetPreset::Balanced => {
+            settings.max_context_chars = 16_000;
+        }
+        BudgetPreset::Thorough => {
+            settings.max_context_chars = 32_000;
+        }
     }
 }
 
@@ -2467,6 +2626,7 @@ mod tests {
             ],
             usage: Default::default(),
             usage_available: false,
+            facts: Default::default(),
         });
 
         assert_eq!(app.prompt_history, vec!["first", "second"]);
@@ -2480,6 +2640,65 @@ mod tests {
         app.submit_prompt_or_command("/stats".to_owned());
 
         assert!(matches!(app.panel, Some(Panel::Stats)));
+    }
+
+    #[test]
+    fn context_command_opens_context_panel() {
+        let bus = EventBus::new(16);
+        let mut app = TuiApp::new(bus, "mock".to_owned(), Some("mock-standard".to_owned()));
+
+        app.submit_prompt_or_command("/context".to_owned());
+
+        assert!(matches!(app.panel, Some(Panel::Context)));
+    }
+
+    #[test]
+    fn rollback_command_emits_rollback_request() {
+        let bus = EventBus::new(16);
+        let mut receiver = bus.subscribe();
+        let mut app = TuiApp::new(bus, "mock".to_owned(), Some("mock-standard".to_owned()));
+
+        app.submit_prompt_or_command("/rollback".to_owned());
+
+        assert!(matches!(receiver.try_recv(), Ok(Event::RollbackRequested)));
+    }
+
+    #[test]
+    fn context_panel_includes_budget_and_fact_details() {
+        let bus = EventBus::new(16);
+        let mut app = TuiApp::new(bus, "mock".to_owned(), Some("mock-standard".to_owned()));
+        app.state.conversation = vec![
+            crate::core::state::ConversationItem {
+                role: MessageRole::User,
+                content: "always use small patches in src/main.rs".to_owned(),
+            },
+            crate::core::state::ConversationItem {
+                role: MessageRole::System,
+                content: "command: `cargo test`\nexit: 0".to_owned(),
+            },
+        ];
+        app.state.conversation_facts =
+            crate::core::facts::ConversationFacts::extract(&app.state.conversation);
+
+        let rendered = app
+            .context_lines()
+            .into_iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(rendered.contains("budget preset: balanced"));
+        assert!(rendered.contains("estimated input:"));
+        assert!(rendered.contains("recent turns: 2 raw"));
+        assert!(rendered.contains("facts:"));
+        assert!(rendered.contains("files"));
+        assert!(rendered.contains("commands"));
+        assert!(rendered.contains("loaded skills:"));
     }
 
     #[test]

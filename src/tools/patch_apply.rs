@@ -7,6 +7,7 @@ use anyhow::{Context, Result, anyhow};
 
 pub fn apply_patch(patch: &str) -> Result<usize> {
     validate_patch(patch)?;
+    check_patch(patch)?;
 
     let changed_files = patch
         .lines()
@@ -41,6 +42,68 @@ pub fn apply_patch(patch: &str) -> Result<usize> {
     }
 
     Ok(changed_files)
+}
+
+pub fn reverse_patch(patch: &str) -> Result<()> {
+    validate_patch(patch)?;
+
+    let mut child = Command::new("git")
+        .args(["apply", "--reverse", "--whitespace=nowarn", "-"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to start git apply --reverse")?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow!("failed to open git apply --reverse stdin"))?;
+    stdin
+        .write_all(patch.as_bytes())
+        .context("failed to send reverse patch")?;
+    drop(stdin);
+
+    let output = child
+        .wait_with_output()
+        .context("failed to run git apply --reverse")?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "git apply --reverse failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+
+    Ok(())
+}
+
+fn check_patch(patch: &str) -> Result<()> {
+    let mut child = Command::new("git")
+        .args(["apply", "--check", "--whitespace=nowarn", "-"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to start git apply --check")?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow!("failed to open git apply --check stdin"))?;
+    stdin
+        .write_all(patch.as_bytes())
+        .context("failed to send patch to git apply --check")?;
+    drop(stdin);
+
+    let output = child
+        .wait_with_output()
+        .context("failed to run git apply --check")?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "git apply --check failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+
+    Ok(())
 }
 
 pub fn validate_patch(patch: &str) -> Result<()> {

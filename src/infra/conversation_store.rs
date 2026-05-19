@@ -3,6 +3,7 @@ use std::{env, fs, path::PathBuf};
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 
+use crate::core::facts::ConversationFacts;
 use crate::core::state::{ConversationItem, ConversationUsageStats};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -10,6 +11,7 @@ pub struct ConversationRecord {
     pub items: Vec<ConversationItem>,
     pub usage: ConversationUsageStats,
     pub usage_available: bool,
+    pub facts: ConversationFacts,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -17,6 +19,8 @@ struct StoredConversation {
     items: Vec<ConversationItem>,
     #[serde(default)]
     usage: ConversationUsageStats,
+    #[serde(default)]
+    facts: ConversationFacts,
 }
 
 pub fn save_conversation(name: &str, record: &ConversationRecord) -> Result<()> {
@@ -35,6 +39,7 @@ pub fn save_conversation(name: &str, record: &ConversationRecord) -> Result<()> 
     let stored = StoredConversation {
         items: record.items.clone(),
         usage: record.usage.clone(),
+        facts: record.facts.clone(),
     };
     let contents =
         serde_json::to_string_pretty(&stored).context("failed to serialize conversation")?;
@@ -143,6 +148,7 @@ fn parse_conversation(contents: &str) -> Result<ConversationRecord> {
         items: stored.items,
         usage: stored.usage,
         usage_available,
+        facts: stored.facts,
     })
 }
 
@@ -159,6 +165,7 @@ mod tests {
         assert_eq!(record.items.len(), 1);
         assert_eq!(record.usage.request_count, 0);
         assert!(!record.usage_available);
+        assert!(record.facts.is_empty());
     }
 
     #[test]
@@ -178,7 +185,8 @@ mod tests {
                     "estimated_next_input_cost_usd":0.1,
                     "provider_id":"openai",
                     "provider_model":"gpt-5.4-nano"
-                }
+                },
+                "facts":{"files":["src/main.rs"],"commands":["cargo test"]}
             }"#,
         )
         .unwrap();
@@ -186,6 +194,7 @@ mod tests {
         assert_eq!(record.items[0].role, MessageRole::User);
         assert_eq!(record.usage.request_count, 2);
         assert_eq!(record.usage.input_tokens, 10);
+        assert_eq!(record.facts.files, vec!["src/main.rs"]);
         assert!(record.usage_available);
     }
 }

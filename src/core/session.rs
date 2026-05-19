@@ -1,14 +1,20 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
+use anyhow::Context;
 use futures::StreamExt;
 use serde::Deserialize;
 use tokio::task::JoinHandle;
 
 use crate::core::context::ContextEngine;
 use crate::core::events::{CommandPurpose, Event, ToolRequest};
+use crate::core::facts::ConversationFacts;
 use crate::core::model::{ModelEvent, ModelProvider};
 use crate::core::project::ProjectContext;
 use crate::core::state::ConversationItem;
@@ -19,7 +25,7 @@ use crate::infra::provider_store::save_provider_settings;
 use crate::providers::catalog::{ProviderSettings, build_provider};
 use crate::tools::file_write::write_file;
 use crate::tools::nix_shell::{CommandEnvironment, NixShellRunner};
-use crate::tools::patch_apply::apply_patch;
+use crate::tools::patch_apply::{apply_patch, reverse_patch};
 
 static NEXT_TOOL_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -32,6 +38,8 @@ pub async fn run(bus: EventBus, provider: Arc<dyn ModelProvider>) {
     let mut compacted_context = String::new();
     let mut current_assistant_response = String::new();
     let mut agent_loop: Option<AgentLoop> = None;
+    let mut conversation_facts = ConversationFacts::default();
+    let mut last_file_change: Option<LastFileChange> = None;
 
     while let Ok(event) = events.recv().await {
         match event {
@@ -47,10 +55,12 @@ pub async fn run(bus: EventBus, provider: Arc<dyn ModelProvider>) {
                 compact_history_to_request_budget(&mut compacted_context, &mut recent_history);
                 let request_history = recent_history.clone();
                 let request_compacted_context = compacted_context.clone();
+                let request_facts = conversation_facts.clone();
                 recent_history.push(ConversationItem {
                     role: crate::core::model::MessageRole::User,
                     content: text.clone(),
                 });
+                conversation_facts = ConversationFacts::extract(&recent_history);
                 compact_history_if_needed(&mut compacted_context, &mut recent_history);
                 current_assistant_response.clear();
 
@@ -63,6 +73,7 @@ pub async fn run(bus: EventBus, provider: Arc<dyn ModelProvider>) {
                         model_text,
                         request_compacted_context,
                         request_history,
+                        request_facts,
                     )
                     .await;
                 }));
@@ -78,6 +89,7 @@ pub async fn run(bus: EventBus, provider: Arc<dyn ModelProvider>) {
                 compact_history_to_request_budget(&mut compacted_context, &mut recent_history);
                 let request_history = recent_history.clone();
                 let request_compacted_context = compacted_context.clone();
+                let request_facts = conversation_facts.clone();
                 current_assistant_response.clear();
 
                 let bus = bus.clone();
@@ -89,6 +101,7 @@ pub async fn run(bus: EventBus, provider: Arc<dyn ModelProvider>) {
                         text,
                         request_compacted_context,
                         request_history,
+                        request_facts,
                     )
                     .await;
                 }));
@@ -96,17 +109,21 @@ pub async fn run(bus: EventBus, provider: Arc<dyn ModelProvider>) {
             Event::ModelTokenReceived { token } => {
                 current_assistant_response.push_str(&token);
             }
-            Event::ModelStreamFinished => {
+            Event::ModelStreamFinished { tool_request_count } => {
                 if !current_assistant_response.is_empty() {
-                    handle_agent_response_status(
+                    let agent_status_handled = handle_agent_response_status(
                         &bus,
                         &mut agent_loop,
                         &current_assistant_response,
                     );
+                    if !agent_status_handled {
+                        handle_agent_tool_request_count(&bus, &mut agent_loop, tool_request_count);
+                    }
                     recent_history.push(ConversationItem {
                         role: crate::core::model::MessageRole::Assistant,
                         content: std::mem::take(&mut current_assistant_response),
                     });
+                    conversation_facts = ConversationFacts::extract(&recent_history);
                     compact_history_if_needed(&mut compacted_context, &mut recent_history);
                 }
             }
@@ -115,6 +132,7 @@ pub async fn run(bus: EventBus, provider: Arc<dyn ModelProvider>) {
                     role: crate::core::model::MessageRole::Assistant,
                     content: format!("Model stream failed: {error}"),
                 });
+                conversation_facts = ConversationFacts::extract(&recent_history);
                 current_assistant_response.clear();
                 compact_history_if_needed(&mut compacted_context, &mut recent_history);
             }
@@ -124,6 +142,7 @@ pub async fn run(bus: EventBus, provider: Arc<dyn ModelProvider>) {
                         role: crate::core::model::MessageRole::Assistant,
                         content: std::mem::take(&mut current_assistant_response),
                     });
+                    conversation_facts = ConversationFacts::extract(&recent_history);
                     compact_history_if_needed(&mut compacted_context, &mut recent_history);
                 }
             }
@@ -131,17 +150,25 @@ pub async fn run(bus: EventBus, provider: Arc<dyn ModelProvider>) {
                 recent_history.clear();
                 compacted_context.clear();
                 current_assistant_response.clear();
+                conversation_facts = ConversationFacts::default();
                 agent_loop = None;
+                last_file_change = None;
                 bus.send(Event::AgentStatusUpdated {
                     phase: None,
                     iterations: 0,
                 });
             }
-            Event::ConversationLoaded { items, .. } => {
+            Event::ConversationLoaded { items, facts, .. } => {
                 recent_history = items.clone();
                 compacted_context.clear();
                 current_assistant_response.clear();
+                conversation_facts = if facts.is_empty() {
+                    ConversationFacts::extract(&recent_history)
+                } else {
+                    facts.clone()
+                };
                 agent_loop = None;
+                last_file_change = None;
                 bus.send(Event::AgentStatusUpdated {
                     phase: None,
                     iterations: 0,
@@ -202,18 +229,60 @@ pub async fn run(bus: EventBus, provider: Arc<dyn ModelProvider>) {
                     }
                 }
             }
+            Event::RollbackRequested => match last_file_change.as_ref() {
+                Some(change) => request_tool_approval(
+                    &bus,
+                    ToolRequest::RollbackLastChange {
+                        summary: change.summary(),
+                    },
+                ),
+                None => bus.send(Event::RollbackFailed {
+                    error: "nothing to rollback in this session".to_owned(),
+                }),
+            },
             Event::ToolApproved { request, .. } => {
                 if active_tool.as_ref().is_some_and(|task| !task.is_finished()) {
                     bus.send(tool_busy_event(request));
                     continue;
                 }
 
-                let environment =
-                    command_environment_for_request(&request, &compacted_context, &recent_history);
-                let bus = bus.clone();
-                active_tool = Some(tokio::spawn(async move {
-                    handle_tool_request(&bus, request, environment).await;
-                }));
+                match request {
+                    ToolRequest::RunCommand { .. } => {
+                        let environment = command_environment_for_request(
+                            &request,
+                            &compacted_context,
+                            &recent_history,
+                        );
+                        let bus = bus.clone();
+                        active_tool = Some(tokio::spawn(async move {
+                            handle_tool_request(&bus, request, environment).await;
+                        }));
+                    }
+                    ToolRequest::WriteFile { path, content } => {
+                        match handle_write_file_request(&bus, path, content) {
+                            Some(change) => last_file_change = Some(change),
+                            None => handle_agent_tool_failure(&bus, &mut agent_loop),
+                        }
+                    }
+                    ToolRequest::ApplyPatch { patch } => {
+                        match handle_apply_patch_request(&bus, patch) {
+                            Some(change) => last_file_change = Some(change),
+                            None => handle_agent_tool_failure(&bus, &mut agent_loop),
+                        }
+                    }
+                    ToolRequest::RollbackLastChange { .. } => match last_file_change.take() {
+                        Some(change) => {
+                            if let Err(error) = handle_rollback_request(&bus, change) {
+                                bus.send(Event::RollbackFailed {
+                                    error: error.to_string(),
+                                });
+                            }
+                        }
+                        None => bus.send(Event::RollbackFailed {
+                            error: "nothing to rollback in this session".to_owned(),
+                        }),
+                    },
+                }
             }
             Event::ToolInterruptRequested => {
                 if let Some(task) = active_tool.take() {
@@ -237,6 +306,7 @@ pub async fn run(bus: EventBus, provider: Arc<dyn ModelProvider>) {
                     &stdout,
                     &stderr,
                 )));
+                conversation_facts = ConversationFacts::extract(&recent_history);
                 compact_history_if_needed(&mut compacted_context, &mut recent_history);
                 handle_agent_tool_run_result(&bus, &mut agent_loop, &command, purpose, exit_code);
             }
@@ -244,6 +314,7 @@ pub async fn run(bus: EventBus, provider: Arc<dyn ModelProvider>) {
                 recent_history.push(system_history_item(format!(
                     "Command failed: `{command}`\nerror: {error}"
                 )));
+                conversation_facts = ConversationFacts::extract(&recent_history);
                 compact_history_if_needed(&mut compacted_context, &mut recent_history);
                 handle_agent_tool_failure(&bus, &mut agent_loop);
             }
@@ -251,6 +322,7 @@ pub async fn run(bus: EventBus, provider: Arc<dyn ModelProvider>) {
                 recent_history.push(system_history_item(format!(
                     "File write completed: `{path}` ({bytes} bytes)."
                 )));
+                conversation_facts = ConversationFacts::extract(&recent_history);
                 compact_history_if_needed(&mut compacted_context, &mut recent_history);
                 handle_agent_file_change_success(&bus, &mut agent_loop);
             }
@@ -258,6 +330,7 @@ pub async fn run(bus: EventBus, provider: Arc<dyn ModelProvider>) {
                 recent_history.push(system_history_item(format!(
                     "File write failed: `{path}`\nerror: {error}"
                 )));
+                conversation_facts = ConversationFacts::extract(&recent_history);
                 compact_history_if_needed(&mut compacted_context, &mut recent_history);
                 handle_agent_tool_failure(&bus, &mut agent_loop);
             }
@@ -265,13 +338,29 @@ pub async fn run(bus: EventBus, provider: Arc<dyn ModelProvider>) {
                 recent_history.push(system_history_item(format!(
                     "Patch applied successfully. Changed files: {changed_files}."
                 )));
+                conversation_facts = ConversationFacts::extract(&recent_history);
                 compact_history_if_needed(&mut compacted_context, &mut recent_history);
                 handle_agent_file_change_success(&bus, &mut agent_loop);
+            }
+            Event::RollbackFinished { summary } => {
+                recent_history.push(system_history_item(format!(
+                    "Rollback completed: {summary}."
+                )));
+                conversation_facts = ConversationFacts::extract(&recent_history);
+                compact_history_if_needed(&mut compacted_context, &mut recent_history);
+            }
+            Event::RollbackFailed { error } => {
+                recent_history.push(system_history_item(format!(
+                    "Rollback failed.\nerror: {error}"
+                )));
+                conversation_facts = ConversationFacts::extract(&recent_history);
+                compact_history_if_needed(&mut compacted_context, &mut recent_history);
             }
             Event::ToolPatchFailed { error } => {
                 recent_history.push(system_history_item(format!(
                     "Patch application failed.\nerror: {error}"
                 )));
+                conversation_facts = ConversationFacts::extract(&recent_history);
                 compact_history_if_needed(&mut compacted_context, &mut recent_history);
                 handle_agent_tool_failure(&bus, &mut agent_loop);
             }
@@ -306,6 +395,35 @@ struct AgentLoop {
     phase: AgentPhase,
     iterations: usize,
     last_test_command: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum LastFileChange {
+    WriteFileBackup {
+        path: String,
+        previous: Option<String>,
+    },
+    PatchReverse {
+        patch: String,
+        changed_files: usize,
+    },
+}
+
+impl LastFileChange {
+    fn summary(&self) -> String {
+        match self {
+            Self::WriteFileBackup { path, previous } => {
+                if previous.is_some() {
+                    format!("restore previous contents of {path}")
+                } else {
+                    format!("delete newly created {path}")
+                }
+            }
+            Self::PatchReverse { changed_files, .. } => {
+                format!("reverse last patch ({changed_files} files)")
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -435,9 +553,9 @@ fn handle_agent_response_status(
     bus: &EventBus,
     agent_loop: &mut Option<AgentLoop>,
     response: &str,
-) {
+) -> bool {
     let Some(loop_state) = agent_loop else {
-        return;
+        return false;
     };
 
     match goal_status(response) {
@@ -449,6 +567,7 @@ fn handle_agent_response_status(
                 phase: None,
                 iterations: 0,
             });
+            true
         }
         Some(AgentPhase::Complete) if loop_state.phase == AgentPhase::Complete => {
             loop_state.phase = AgentPhase::Complete;
@@ -458,6 +577,7 @@ fn handle_agent_response_status(
                 phase: None,
                 iterations: 0,
             });
+            true
         }
         Some(AgentPhase::Complete) => {
             let prompt = format!(
@@ -465,8 +585,38 @@ fn handle_agent_response_status(
                 agent_phase_prompt(&loop_state.goal, loop_state.phase, loop_state.iterations)
             );
             continue_agent_with_prompt(bus, loop_state, prompt);
+            true
         }
-        _ => {}
+        _ => false,
+    }
+}
+
+fn handle_agent_tool_request_count(
+    bus: &EventBus,
+    agent_loop: &mut Option<AgentLoop>,
+    tool_request_count: usize,
+) {
+    if tool_request_count > 0 {
+        return;
+    }
+
+    let Some(loop_state) = agent_loop else {
+        return;
+    };
+
+    match loop_state.phase {
+        AgentPhase::Plan => {
+            loop_state.phase = AgentPhase::Iterate;
+            continue_agent_phase(bus, loop_state);
+        }
+        AgentPhase::Iterate
+        | AgentPhase::TestEvaluate
+        | AgentPhase::Refactor
+        | AgentPhase::FinalEvaluate => {
+            let prompt = no_tool_correction_prompt(loop_state);
+            continue_agent_with_prompt(bus, loop_state, prompt);
+        }
+        AgentPhase::Complete | AgentPhase::Blocked => {}
     }
 }
 
@@ -580,23 +730,38 @@ fn agent_phase_prompt(goal: &str, phase: AgentPhase, iteration: usize) -> String
     )
 }
 
+fn no_tool_correction_prompt(loop_state: &AgentLoop) -> String {
+    format!(
+        "goal: |\n  {}\nphase: {}\niteration: {}\nissue: no_tool_request\nrequired: emit harness-tool JSON for apply_patch/write_file/run_command, or goal_status: blocked with the smallest missing fact",
+        loop_state.goal,
+        loop_state.phase.label(),
+        loop_state.iterations
+    )
+}
+
 async fn handle_prompt(
     bus: &EventBus,
     provider: Arc<dyn ModelProvider>,
     text: String,
     compacted_context: String,
     recent_history: Vec<ConversationItem>,
+    facts: ConversationFacts,
 ) {
-    let request =
-        match ContextEngine::default().build_request(text, &compacted_context, &recent_history) {
-            Ok(request) => request,
-            Err(error) => {
-                bus.send(Event::ModelStreamFailed {
-                    error: error.to_string(),
-                });
-                return;
-            }
-        };
+    let built = match ContextEngine::default().build_request_with_facts(
+        text,
+        &compacted_context,
+        &recent_history,
+        &facts,
+    ) {
+        Ok(built) => built,
+        Err(error) => {
+            bus.send(Event::ModelStreamFailed {
+                error: error.to_string(),
+            });
+            return;
+        }
+    };
+    let request = built.request;
 
     bus.send(Event::RequestEstimated {
         input_tokens: estimate_request_tokens(&request),
@@ -606,6 +771,7 @@ async fn handle_prompt(
             .unwrap_or_else(|_| {
                 crate::core::context::PromptSettings::default().effective_max_context_chars()
             }),
+        report: built.report,
     });
     bus.send(Event::ModelStreamStarted);
 
@@ -628,8 +794,11 @@ async fn handle_prompt(
                 });
             }
             Ok(ModelEvent::Finished) => {
-                bus.send(Event::ModelStreamFinished);
-                request_tools_from_response(bus, &assistant_response);
+                let parsed = parse_tool_requests(&assistant_response);
+                bus.send(Event::ModelStreamFinished {
+                    tool_request_count: parsed.requests.len(),
+                });
+                request_tools(bus, parsed);
                 return;
             }
             Err(error) => {
@@ -641,8 +810,11 @@ async fn handle_prompt(
         }
     }
 
-    bus.send(Event::ModelStreamFinished);
-    request_tools_from_response(bus, &assistant_response);
+    let parsed = parse_tool_requests(&assistant_response);
+    bus.send(Event::ModelStreamFinished {
+        tool_request_count: parsed.requests.len(),
+    });
+    request_tools(bus, parsed);
 }
 
 fn estimate_request_tokens(request: &crate::core::model::ModelRequest) -> usize {
@@ -956,7 +1128,148 @@ async fn handle_tool_request(
                 }
             }
         }
+        ToolRequest::RollbackLastChange { summary } => {
+            bus.send(Event::RollbackFailed {
+                error: format!("rollback `{summary}` cannot run in command tool worker"),
+            });
+        }
     }
+}
+
+fn handle_write_file_request(
+    bus: &EventBus,
+    path: String,
+    content: String,
+) -> Option<LastFileChange> {
+    bus.send(Event::ToolWriteStarted { path: path.clone() });
+
+    let previous = match backup_file_contents(&path) {
+        Ok(previous) => previous,
+        Err(error) => {
+            bus.send(Event::ToolWriteFailed {
+                path,
+                error: error.to_string(),
+            });
+            return None;
+        }
+    };
+
+    match write_file(&path, &content) {
+        Ok(bytes) => {
+            bus.send(Event::ToolWriteFinished {
+                path: path.clone(),
+                bytes,
+            });
+            Some(LastFileChange::WriteFileBackup { path, previous })
+        }
+        Err(error) => {
+            bus.send(Event::ToolWriteFailed {
+                path,
+                error: error.to_string(),
+            });
+            None
+        }
+    }
+}
+
+fn handle_apply_patch_request(bus: &EventBus, patch: String) -> Option<LastFileChange> {
+    bus.send(Event::ToolPatchStarted);
+
+    match apply_patch(&patch) {
+        Ok(changed_files) => {
+            bus.send(Event::ToolPatchFinished { changed_files });
+            Some(LastFileChange::PatchReverse {
+                patch,
+                changed_files,
+            })
+        }
+        Err(error) => {
+            bus.send(Event::ToolPatchFailed {
+                error: error.to_string(),
+            });
+            None
+        }
+    }
+}
+
+fn handle_rollback_request(bus: &EventBus, change: LastFileChange) -> anyhow::Result<()> {
+    let summary = change.summary();
+    bus.send(Event::RollbackStarted {
+        summary: summary.clone(),
+    });
+
+    match change {
+        LastFileChange::WriteFileBackup { path, previous } => {
+            rollback_write_file(&path, previous)?;
+        }
+        LastFileChange::PatchReverse { patch, .. } => {
+            reverse_patch(&patch)?;
+        }
+    }
+
+    bus.send(Event::RollbackFinished { summary });
+    Ok(())
+}
+
+fn backup_file_contents(path: &str) -> anyhow::Result<Option<String>> {
+    let path = validate_project_path(path)?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    if !path.is_file() {
+        return Err(anyhow::anyhow!("path is not a file"));
+    }
+
+    fs::read_to_string(&path)
+        .map(Some)
+        .with_context(|| format!("failed to read backup for {}", path.display()))
+}
+
+fn rollback_write_file(path: &str, previous: Option<String>) -> anyhow::Result<()> {
+    let path = validate_project_path(path)?;
+    match previous {
+        Some(contents) => {
+            if let Some(parent) = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                fs::create_dir_all(parent).with_context(|| {
+                    format!("failed to recreate directory {}", parent.display())
+                })?;
+            }
+            fs::write(&path, contents)
+                .with_context(|| format!("failed to restore {}", path.display()))?;
+        }
+        None => {
+            if path.exists() {
+                fs::remove_file(&path)
+                    .with_context(|| format!("failed to remove {}", path.display()))?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_project_path(path: &str) -> anyhow::Result<PathBuf> {
+    if path.trim().is_empty() {
+        return Err(anyhow::anyhow!("path cannot be empty"));
+    }
+
+    let path = Path::new(path);
+    if path.is_absolute() {
+        return Err(anyhow::anyhow!("absolute paths are not allowed"));
+    }
+    if path.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::ParentDir | std::path::Component::RootDir
+        )
+    }) {
+        return Err(anyhow::anyhow!("path cannot escape the project directory"));
+    }
+
+    Ok(path.to_path_buf())
 }
 
 fn command_environment_for_request(
@@ -1025,23 +1338,33 @@ fn tool_busy_event(request: ToolRequest) -> Event {
         ToolRequest::ApplyPatch { .. } => Event::ToolPatchFailed {
             error: "another tool command is already running".to_owned(),
         },
+        ToolRequest::RollbackLastChange { .. } => Event::RollbackFailed {
+            error: "another tool command is already running".to_owned(),
+        },
     }
 }
 
-fn request_tools_from_response(bus: &EventBus, response: &str) {
-    for request in parse_tool_requests(response) {
+#[derive(Clone, Debug, Default)]
+struct ParsedToolRequests {
+    requests: Vec<ToolRequest>,
+}
+
+fn request_tools(bus: &EventBus, parsed: ParsedToolRequests) {
+    for request in parsed.requests {
         request_tool_approval(bus, request);
     }
 }
 
-fn parse_tool_requests(response: &str) -> Vec<ToolRequest> {
-    response
+fn parse_tool_requests(response: &str) -> ParsedToolRequests {
+    let requests = response
         .split("```harness-tool")
         .skip(1)
         .filter_map(|block| block.split_once("```").map(|(json, _)| json.trim()))
         .filter_map(|json| serde_json::from_str::<ModelToolCall>(json).ok())
         .filter_map(ModelToolCall::into_request)
-        .collect()
+        .collect();
+
+    ParsedToolRequests { requests }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1155,7 +1478,7 @@ mod tests {
 ```
 "#;
 
-        let requests = parse_tool_requests(response);
+        let requests = parse_tool_requests(response).requests;
 
         assert_eq!(requests.len(), 3);
         assert!(matches!(requests[0], ToolRequest::RunCommand { .. }));
@@ -1198,7 +1521,7 @@ mod tests {
 ```
 "#;
 
-        let requests = parse_tool_requests(response);
+        let requests = parse_tool_requests(response).requests;
 
         assert!(matches!(
             &requests[0],
@@ -1292,11 +1615,121 @@ mod tests {
             last_test_command: None,
         });
 
-        handle_agent_response_status(&bus, &mut agent_loop, "goal_status: complete");
+        assert!(handle_agent_response_status(
+            &bus,
+            &mut agent_loop,
+            "goal_status: complete"
+        ));
 
         let loop_state = agent_loop.as_ref().unwrap();
         assert_eq!(loop_state.phase, AgentPhase::Iterate);
         assert_eq!(loop_state.iterations, 1);
+    }
+
+    #[test]
+    fn no_tool_plan_response_advances_to_iterate() {
+        let bus = EventBus::new(16);
+        let mut receiver = bus.subscribe();
+        let mut agent_loop = Some(AgentLoop {
+            goal: "write hello script".to_owned(),
+            phase: AgentPhase::Plan,
+            iterations: 0,
+            last_test_command: None,
+        });
+
+        handle_agent_tool_request_count(&bus, &mut agent_loop, 0);
+
+        let loop_state = agent_loop.as_ref().unwrap();
+        assert_eq!(loop_state.phase, AgentPhase::Iterate);
+        assert_eq!(loop_state.iterations, 1);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::AgentStatusUpdated {
+                phase: Some(_),
+                iterations: 1
+            })
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::InternalPromptSubmitted { text }) if text.contains("phase: iterate")
+        ));
+    }
+
+    #[test]
+    fn no_tool_iterate_response_emits_correction_prompt() {
+        let bus = EventBus::new(16);
+        let mut receiver = bus.subscribe();
+        let mut agent_loop = Some(AgentLoop {
+            goal: "fix src/main.rs".to_owned(),
+            phase: AgentPhase::Iterate,
+            iterations: 2,
+            last_test_command: None,
+        });
+
+        handle_agent_tool_request_count(&bus, &mut agent_loop, 0);
+
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::AgentStatusUpdated { iterations: 3, .. })
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::InternalPromptSubmitted { text })
+                if text.contains("issue: no_tool_request")
+                    && text.contains("required: emit harness-tool JSON")
+        ));
+    }
+
+    #[test]
+    fn rollback_write_restores_existing_file() {
+        let path = format!(
+            "target/harness-rollback-existing-{}.txt",
+            std::process::id()
+        );
+        fs::create_dir_all("target").unwrap();
+        fs::write(&path, "before").unwrap();
+        let bus = EventBus::new(16);
+
+        let change = handle_write_file_request(&bus, path.clone(), "after".to_owned()).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "after");
+
+        handle_rollback_request(&bus, change).unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "before");
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn rollback_write_deletes_new_file() {
+        let path = format!("target/harness-rollback-new-{}.txt", std::process::id());
+        let _ = fs::remove_file(&path);
+        let bus = EventBus::new(16);
+
+        let change = handle_write_file_request(&bus, path.clone(), "new".to_owned()).unwrap();
+        assert!(Path::new(&path).exists());
+
+        handle_rollback_request(&bus, change).unwrap();
+
+        assert!(!Path::new(&path).exists());
+    }
+
+    #[test]
+    fn rollback_patch_reverses_applied_patch() {
+        let path = format!("target/harness-rollback-patch-{}.txt", std::process::id());
+        fs::create_dir_all("target").unwrap();
+        fs::write(&path, "before\n").unwrap();
+        let patch = format!(
+            "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-before\n+after\n"
+        );
+        let bus = EventBus::new(16);
+
+        let change = handle_apply_patch_request(&bus, patch).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "after\n");
+
+        handle_rollback_request(&bus, change).unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "before\n");
+        let _ = fs::remove_file(path);
     }
 
     #[test]

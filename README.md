@@ -84,6 +84,8 @@ Useful commands inside the TUI:
 /diff       ask using the current git diff as compact context
 /goal       run a bounded plan/attempt/evaluate loop
 /compact    immediately compact internal conversation context
+/context    preview the exact context budget for the next request
+/rollback   undo the most recent successful file-changing tool
 /run        run a command; uses nix develop only when flake.nix is known
 /stats      show usage and cost stats for the active conversation
 /access     require or disable confirmation for tools
@@ -141,7 +143,7 @@ This opens a toggle menu. Filled circles are enabled, hollow circles are disable
 Current modes:
 
 ```text
-Cheap        force terse modes and a smaller request context budget
+Budget       cheap, balanced, or thorough context preset
 Caveman      short simple English
 DSL          structured prompt-friendly sections
 Girlfriend   warm supportive tone, still technical and non-sexual
@@ -149,9 +151,20 @@ Autocompact  context size where older turns fold into prompt DSL
 Max Context  request character budget before recent history is trimmed
 ```
 
-Autocompact defaults to `24000` approximate characters and max context defaults to `16000`. Set them from the menu, or directly:
+Budget presets control the default request budget and how much raw recent history is kept:
 
 ```text
+cheap      12000 chars, terse modes, 2 recent turns
+balanced   16000 chars, default behavior, 4 recent turns
+thorough   32000 chars, larger context, 6 recent turns
+```
+
+Autocompact defaults to `24000` approximate characters and max context defaults to the active preset. Set them from the menu, or directly:
+
+```text
+/options budget cheap
+/options budget balanced
+/options budget thorough
 /options cheap on
 /options compact 32000
 /options max-context 16000
@@ -170,6 +183,8 @@ Options are stored under:
 Harness ships with built-in Markdown skills for:
 
 ```text
+agent
+patch
 nix
 rust
 diff
@@ -236,6 +251,14 @@ You can also use:
 /diff review these changes for bugs
 ```
 
+Use:
+
+```text
+/context
+```
+
+to inspect what the next request will include before sending it. The preview shows system prompt size, extracted conversation facts, compacted context, recent turns kept or dropped, referenced files/diffs, loaded skills, estimated input tokens/cost, and the active budget preset.
+
 ## Tool Access
 
 Harness can run commands, write files, and apply unified diffs through typed tool requests. By default, it asks for confirmation before doing either command execution or file-changing work.
@@ -264,6 +287,14 @@ Enter approves | Esc denies
 ```
 
 Model-initiated file writes use Harness tool blocks internally and are confirmed before execution unless confirmation is disabled.
+
+Use:
+
+```text
+/rollback
+```
+
+to undo the most recent successful file write or patch from the current session. Rollback is session-local, only tracks the last file-changing tool, and uses the same file-write confirmation setting as edits.
 
 ## Conversations
 

@@ -3,6 +3,7 @@ use std::{collections::BTreeSet, fs, path::PathBuf, process::Command};
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 
+use crate::core::facts::ConversationFacts;
 use crate::core::model::{MessageRole, ModelMessage, ModelRequest};
 use crate::core::project::ProjectContext;
 use crate::core::state::ConversationItem;
@@ -32,19 +33,41 @@ impl ContextEngine {
         }
     }
 
+    #[cfg(test)]
     pub fn build_request(
         &self,
         user_text: String,
         compacted_context: &str,
         recent_history: &[ConversationItem],
     ) -> Result<ModelRequest> {
+        self.build_request_with_facts(
+            user_text,
+            compacted_context,
+            recent_history,
+            &ConversationFacts::default(),
+        )
+        .map(|built| built.request)
+    }
+
+    pub fn build_request_with_facts(
+        &self,
+        user_text: String,
+        compacted_context: &str,
+        recent_history: &[ConversationItem],
+        facts: &ConversationFacts,
+    ) -> Result<BuiltContext> {
         let is_internal_agent_prompt = is_internal_agent_prompt(&user_text);
+        let raw_recent_turns = recent_history.len();
+        let included_history = budget_recent_history(recent_history, &user_text, &self.settings);
+        let included_recent_turns = included_history.len();
+        let (system_content, references, loaded_skills) =
+            self.system_prompt(&user_text, compacted_context, facts)?;
         let mut messages = vec![ModelMessage {
             role: MessageRole::System,
-            content: self.system_prompt(&user_text, compacted_context)?,
+            content: system_content,
         }];
 
-        for item in budget_recent_history(recent_history, &user_text, &self.settings) {
+        for item in included_history {
             messages.push(ModelMessage {
                 role: item.role.clone(),
                 content: item.content.clone(),
@@ -56,32 +79,77 @@ impl ContextEngine {
             content: user_text,
         });
 
-        Ok(ModelRequest {
-            messages: budget_request_messages(messages, &self.settings, is_internal_agent_prompt),
+        let messages = budget_request_messages(messages, &self.settings, is_internal_agent_prompt);
+        let report = ContextReport::from_messages(
+            &messages,
+            compacted_context,
+            facts,
+            raw_recent_turns,
+            included_recent_turns,
+            self.settings.effective_max_context_chars(),
+            self.settings.effective_budget_preset(),
+            references,
+            loaded_skills,
+        );
+
+        Ok(BuiltContext {
+            request: ModelRequest { messages },
+            report,
         })
     }
 
-    fn system_prompt(&self, user_text: &str, compacted_context: &str) -> Result<String> {
-        let called_skills = self.skills.load_called_skills(user_text)?;
+    pub fn preview_context(
+        &self,
+        user_text: String,
+        compacted_context: &str,
+        recent_history: &[ConversationItem],
+        facts: &ConversationFacts,
+    ) -> Result<ContextReport> {
+        self.build_request_with_facts(user_text, compacted_context, recent_history, facts)
+            .map(|built| built.report)
+    }
+
+    fn system_prompt(
+        &self,
+        user_text: &str,
+        compacted_context: &str,
+        facts: &ConversationFacts,
+    ) -> Result<(String, Vec<String>, Vec<String>)> {
+        let mut references = Vec::new();
+        let project_context = ProjectContext::discover();
+        let called_skill_names = auto_skill_names(
+            user_text,
+            compacted_context,
+            facts,
+            &self.settings,
+            &project_context,
+        );
+        let called_skills = self.skills.load_named_skills(&called_skill_names)?;
         let mut prompt = self.skills.load_prompt_fragment("system")?;
         prompt.push_str("\n\nEnabled prompt skills:\n");
         prompt.push_str(&self.settings.instructions(&self.skills)?);
         prompt.push_str("\n\nDiscovered project context:\n");
-        prompt.push_str(&ProjectContext::discover().to_prompt_dsl());
+        prompt.push_str(&project_context.to_prompt_dsl());
+
+        let facts_dsl = facts.to_prompt_dsl();
+        if !facts_dsl.trim().is_empty() {
+            prompt.push_str("\n\nConversation facts:\n");
+            prompt.push_str(facts_dsl.trim());
+        }
 
         if !compacted_context.trim().is_empty() {
             prompt.push_str("\n\nCompacted conversation history:\n");
             prompt.push_str(compacted_context.trim());
         }
 
-        append_referenced_diff(&mut prompt, user_text, &self.settings);
+        append_referenced_diff(&mut prompt, user_text, &self.settings, &mut references);
 
         if called_skills.is_empty() {
-            append_referenced_files(&mut prompt, user_text, &self.settings);
-            return Ok(prompt);
+            append_referenced_files(&mut prompt, user_text, &self.settings, &mut references);
+            return Ok((prompt, references, called_skill_names));
         }
 
-        prompt.push_str("\n\nCalled Markdown skills:\n");
+        prompt.push_str("\n\nLoaded Markdown skills:\n");
 
         for skill in called_skills {
             prompt.push_str(&format!(
@@ -90,8 +158,79 @@ impl ContextEngine {
             ));
         }
 
-        append_referenced_files(&mut prompt, user_text, &self.settings);
-        Ok(prompt)
+        append_referenced_files(&mut prompt, user_text, &self.settings, &mut references);
+        Ok((prompt, references, called_skill_names))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BuiltContext {
+    pub request: ModelRequest,
+    pub report: ContextReport,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetPreset {
+    Cheap,
+    #[default]
+    Balanced,
+    Thorough,
+}
+
+impl BudgetPreset {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cheap => "cheap",
+            Self::Balanced => "balanced",
+            Self::Thorough => "thorough",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ContextReport {
+    pub system_chars: usize,
+    pub facts_chars: usize,
+    pub compacted_context_chars: usize,
+    pub raw_recent_turns: usize,
+    pub included_recent_turns: usize,
+    pub dropped_recent_turns: usize,
+    pub input_chars: usize,
+    pub input_tokens: usize,
+    pub max_context_chars: usize,
+    pub budget_preset: BudgetPreset,
+    pub references: Vec<String>,
+    pub loaded_skills: Vec<String>,
+}
+
+impl ContextReport {
+    fn from_messages(
+        messages: &[ModelMessage],
+        compacted_context: &str,
+        facts: &ConversationFacts,
+        raw_recent_turns: usize,
+        included_recent_turns: usize,
+        max_context_chars: usize,
+        budget_preset: BudgetPreset,
+        references: Vec<String>,
+        loaded_skills: Vec<String>,
+    ) -> Self {
+        let input_chars = messages.iter().map(message_chars).sum::<usize>();
+        Self {
+            system_chars: messages.first().map(message_chars).unwrap_or_default(),
+            facts_chars: facts.to_prompt_dsl().chars().count(),
+            compacted_context_chars: compacted_context.chars().count(),
+            raw_recent_turns,
+            included_recent_turns,
+            dropped_recent_turns: raw_recent_turns.saturating_sub(included_recent_turns),
+            input_chars,
+            input_tokens: input_chars.div_ceil(4).max(1),
+            max_context_chars,
+            budget_preset,
+            references,
+            loaded_skills,
+        }
     }
 }
 
@@ -102,6 +241,7 @@ pub struct PromptSettings {
     pub dsl_mode: bool,
     pub girlfriend_mode: bool,
     pub cheap_mode: bool,
+    pub budget_preset: BudgetPreset,
     pub autocompact_threshold_chars: usize,
     pub max_context_chars: usize,
 }
@@ -113,6 +253,7 @@ impl Default for PromptSettings {
             dsl_mode: false,
             girlfriend_mode: true,
             cheap_mode: false,
+            budget_preset: BudgetPreset::Balanced,
             autocompact_threshold_chars: 24_000,
             max_context_chars: 16_000,
         }
@@ -151,26 +292,51 @@ impl PromptSettings {
     }
 
     pub fn effective_max_context_chars(&self) -> usize {
-        if self.cheap_mode {
-            12_000
+        let preset_value = match self.effective_budget_preset() {
+            BudgetPreset::Cheap => 12_000,
+            BudgetPreset::Balanced => 16_000,
+            BudgetPreset::Thorough => 32_000,
+        };
+
+        if self.max_context_chars == PromptSettings::default().max_context_chars {
+            preset_value
         } else {
             self.max_context_chars.max(4_000)
         }
     }
 
     fn recent_tail_turns(&self, is_internal_agent_prompt: bool) -> usize {
-        if self.cheap_mode || is_internal_agent_prompt {
-            2
+        if is_internal_agent_prompt {
+            return 2;
+        }
+
+        match self.effective_budget_preset() {
+            BudgetPreset::Cheap => 2,
+            BudgetPreset::Balanced => 4,
+            BudgetPreset::Thorough => 6,
+        }
+    }
+
+    pub fn effective_budget_preset(&self) -> BudgetPreset {
+        if self.cheap_mode {
+            BudgetPreset::Cheap
         } else {
-            4
+            self.budget_preset
         }
     }
 
     fn diff_limit_chars(&self) -> usize {
-        if self.cheap_mode {
-            16 * 1024
-        } else {
-            24 * 1024
+        match self.effective_budget_preset() {
+            BudgetPreset::Cheap => 16 * 1024,
+            BudgetPreset::Balanced => 24 * 1024,
+            BudgetPreset::Thorough => 48 * 1024,
+        }
+    }
+
+    fn file_limit_bytes(&self) -> u64 {
+        match self.effective_budget_preset() {
+            BudgetPreset::Cheap | BudgetPreset::Balanced => 32 * 1024,
+            BudgetPreset::Thorough => 64 * 1024,
         }
     }
 }
@@ -252,11 +418,8 @@ impl SkillLibrary {
         Ok(skills)
     }
 
-    fn load_called_skills(&self, text: &str) -> Result<Vec<Skill>> {
-        called_skill_names(text)
-            .into_iter()
-            .map(|name| self.load(&name))
-            .collect()
+    fn load_named_skills(&self, names: &[String]) -> Result<Vec<Skill>> {
+        names.into_iter().map(|name| self.load(name)).collect()
     }
 
     fn load(&self, name: &str) -> Result<Skill> {
@@ -355,7 +518,78 @@ fn references_diff(text: &str) -> bool {
         .any(|token| matches!(token, "@diff" | "@gitdiff"))
 }
 
-fn append_referenced_diff(prompt: &mut String, user_text: &str, settings: &PromptSettings) {
+fn auto_skill_names(
+    user_text: &str,
+    compacted_context: &str,
+    facts: &ConversationFacts,
+    settings: &PromptSettings,
+    project_context: &ProjectContext,
+) -> Vec<String> {
+    let mut names = BTreeSet::new();
+    for name in called_skill_names(user_text) {
+        names.insert(name);
+    }
+
+    let lower = user_text.to_ascii_lowercase();
+    let context_blob = format!(
+        "{user_text}\n{compacted_context}\n{}\n{}",
+        facts.to_prompt_dsl(),
+        project_context.to_prompt_dsl()
+    )
+    .to_ascii_lowercase();
+
+    if is_internal_agent_prompt(user_text) || lower.contains("goal:") {
+        names.insert("agent".to_owned());
+    }
+
+    if ["edit", "fix", "refactor", "update", "patch", "change"]
+        .iter()
+        .any(|word| contains_word(&lower, word))
+    {
+        names.insert("patch".to_owned());
+    }
+
+    if references_diff(user_text) || user_text.trim_start().starts_with("/diff") {
+        names.insert("diff".to_owned());
+    }
+
+    if context_blob.contains("cargo.toml")
+        || context_blob.contains(".rs")
+        || context_blob.contains("cargo test")
+        || context_blob.contains("cargo check")
+    {
+        names.insert("rust".to_owned());
+    }
+
+    if project_context.has_flake
+        || context_blob.contains("flake.nix")
+        || context_blob.contains(".nix")
+        || context_blob.contains("nix develop")
+    {
+        names.insert("nix".to_owned());
+    }
+
+    if settings.effective_budget_preset() == BudgetPreset::Cheap
+        || context_blob.chars().count()
+            > settings.effective_max_context_chars().saturating_mul(3) / 4
+    {
+        names.insert("token".to_owned());
+    }
+
+    names.into_iter().collect()
+}
+
+fn contains_word(text: &str, word: &str) -> bool {
+    text.split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+        .any(|part| part == word)
+}
+
+fn append_referenced_diff(
+    prompt: &mut String,
+    user_text: &str,
+    settings: &PromptSettings,
+    references: &mut Vec<String>,
+) {
     if !references_diff(user_text) {
         return;
     }
@@ -364,8 +598,11 @@ fn append_referenced_diff(prompt: &mut String, user_text: &str, settings: &Promp
     match repository_diff() {
         Ok(diff) if diff.trim().is_empty() => {
             prompt.push_str("\n<git-diff empty=\"true\" />\n");
+            references.push("diff: empty".to_owned());
         }
         Ok(diff) => {
+            let diff_chars = diff.chars().count();
+            let limit = settings.diff_limit_chars();
             prompt.push_str("\n<git-diff>\n");
             let summary = diff_summary(&diff);
             if !summary.is_empty() {
@@ -373,15 +610,13 @@ fn append_referenced_diff(prompt: &mut String, user_text: &str, settings: &Promp
                 prompt.push_str(&summary);
                 prompt.push_str("</summary>\n");
             }
-            prompt.push_str(&truncate_context_block(
-                "git-diff",
-                &diff,
-                settings.diff_limit_chars(),
-            ));
+            prompt.push_str(&truncate_context_block("git-diff", &diff, limit));
             prompt.push_str("\n</git-diff>\n");
+            references.push(reference_report("diff", diff_chars, limit));
         }
         Err(error) => {
             prompt.push_str(&format!("\n<git-diff error=\"{}\" />\n", error));
+            references.push(format!("diff: error {error}"));
         }
     }
 }
@@ -426,7 +661,12 @@ fn git_output<const N: usize>(args: [&str; N]) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn append_referenced_files(prompt: &mut String, user_text: &str, settings: &PromptSettings) {
+fn append_referenced_files(
+    prompt: &mut String,
+    user_text: &str,
+    settings: &PromptSettings,
+    references: &mut Vec<String>,
+) {
     let files = called_file_paths(user_text);
     if files.is_empty() {
         return;
@@ -434,22 +674,25 @@ fn append_referenced_files(prompt: &mut String, user_text: &str, settings: &Prom
 
     prompt.push_str("\n\nReferenced files:\n");
     for path in files {
-        match read_referenced_file(&path, 32 * 1024) {
+        match read_referenced_file(&path, settings.file_limit_bytes()) {
             Ok(ReferencedFile::Content(content)) => {
+                let content_chars = content.chars().count();
+                let limit = settings.effective_max_context_chars() / 2;
                 prompt.push_str(&format!(
                     "\n<file path=\"{}\">\n{}\n</file>\n",
                     path,
-                    truncate_context_block(
-                        "file",
-                        &content,
-                        settings.effective_max_context_chars() / 2
-                    )
+                    truncate_context_block("file", &content, limit)
                 ));
+                references.push(reference_report(&path, content_chars, limit));
             }
             Ok(ReferencedFile::TooLarge { bytes }) => {
                 prompt.push_str(&format!(
                     "\n<file path=\"{}\" omitted=\"too-large\" bytes=\"{}\">Request narrower context for this file before editing it.</file>\n",
                     path, bytes
+                ));
+                references.push(format!(
+                    "{path}: omitted too-large {bytes} bytes (limit {} bytes)",
+                    settings.file_limit_bytes()
                 ));
             }
             Err(error) => {
@@ -457,8 +700,17 @@ fn append_referenced_files(prompt: &mut String, user_text: &str, settings: &Prom
                     "\n<file path=\"{}\" error=\"{}\" />\n",
                     path, error
                 ));
+                references.push(format!("{path}: error {error}"));
             }
         }
+    }
+}
+
+fn reference_report(label: &str, chars: usize, limit: usize) -> String {
+    if chars > limit {
+        format!("{label}: truncated {limit} of {chars} chars")
+    } else {
+        format!("{label}: included {chars} chars")
     }
 }
 
@@ -521,7 +773,7 @@ pub fn truncate_context_block(label: &str, text: &str, max_chars: usize) -> Stri
 }
 
 fn is_internal_agent_prompt(text: &str) -> bool {
-    text.contains("agent_phase:")
+    text.contains("agent_phase:") || (text.contains("phase:") && text.contains("iteration:"))
 }
 
 fn budget_recent_history<'a>(
@@ -767,6 +1019,29 @@ mod tests {
     }
 
     #[test]
+    fn budget_presets_drive_effective_limits() {
+        let cheap = PromptSettings {
+            budget_preset: BudgetPreset::Cheap,
+            max_context_chars: 16_000,
+            ..PromptSettings::default()
+        };
+        let balanced = PromptSettings::default();
+        let thorough = PromptSettings {
+            budget_preset: BudgetPreset::Thorough,
+            max_context_chars: 16_000,
+            ..PromptSettings::default()
+        };
+
+        assert_eq!(cheap.effective_max_context_chars(), 12_000);
+        assert_eq!(cheap.diff_limit_chars(), 16 * 1024);
+        assert_eq!(balanced.effective_max_context_chars(), 16_000);
+        assert_eq!(balanced.diff_limit_chars(), 24 * 1024);
+        assert_eq!(thorough.effective_max_context_chars(), 32_000);
+        assert_eq!(thorough.diff_limit_chars(), 48 * 1024);
+        assert_eq!(thorough.file_limit_bytes(), 64 * 1024);
+    }
+
+    #[test]
     fn budget_request_keeps_current_prompt_and_trims_old_history() {
         let settings = PromptSettings {
             max_context_chars: 500,
@@ -809,6 +1084,129 @@ mod tests {
         assert_eq!(kept.len(), 2);
         assert_eq!(kept[0].content, "turn 3");
         assert_eq!(kept[1].content, "turn 4");
+    }
+
+    #[test]
+    fn request_includes_conversation_facts_before_compacted_context() {
+        let engine = ContextEngine::default();
+        let facts = ConversationFacts {
+            files: vec!["src/main.rs".to_owned()],
+            commands: vec!["cargo test".to_owned()],
+            ..ConversationFacts::default()
+        };
+
+        let built = engine
+            .build_request_with_facts(
+                "continue".to_owned(),
+                "conversation_context:\n  fact: prior decision",
+                &[],
+                &facts,
+            )
+            .unwrap();
+        let system = &built.request.messages[0].content;
+        let facts_index = system.find("conversation_facts:").unwrap();
+        let compacted_index = system.find("conversation_context:").unwrap();
+
+        assert!(system.contains("src/main.rs"));
+        assert!(system.contains("cargo test"));
+        assert!(facts_index < compacted_index);
+        assert!(built.report.facts_chars > 0);
+    }
+
+    #[test]
+    fn auto_loads_agent_and_patch_skills_for_goal_edits() {
+        let engine = ContextEngine::default();
+        let built = engine
+            .build_request_with_facts(
+                "goal: |\n  fix src/main.rs\nphase: iterate\niteration: 1".to_owned(),
+                "",
+                &[],
+                &ConversationFacts::default(),
+            )
+            .unwrap();
+
+        assert!(built.report.loaded_skills.contains(&"agent".to_owned()));
+        assert!(built.report.loaded_skills.contains(&"patch".to_owned()));
+        assert!(built.request.messages[0].content.contains("Agent Skill"));
+        assert!(built.request.messages[0].content.contains("Patch Skill"));
+    }
+
+    #[test]
+    fn auto_loads_diff_rust_nix_and_token_skills_when_triggered() {
+        let engine = ContextEngine::with_settings(PromptSettings {
+            budget_preset: BudgetPreset::Cheap,
+            max_context_chars: 16_000,
+            ..PromptSettings::default()
+        });
+        let facts = ConversationFacts {
+            files: vec!["flake.nix".to_owned(), "src/main.rs".to_owned()],
+            commands: vec!["cargo test".to_owned()],
+            ..ConversationFacts::default()
+        };
+
+        let built = engine
+            .build_request_with_facts("@diff fix the Rust build".to_owned(), "", &[], &facts)
+            .unwrap();
+
+        for skill in ["diff", "nix", "rust", "token"] {
+            assert!(built.report.loaded_skills.contains(&skill.to_owned()));
+        }
+    }
+
+    #[test]
+    fn context_preview_reports_included_and_dropped_recent_turns() {
+        let engine = ContextEngine::with_settings(PromptSettings {
+            budget_preset: BudgetPreset::Cheap,
+            max_context_chars: 16_000,
+            ..PromptSettings::default()
+        });
+        let history = (0..5)
+            .map(|index| ConversationItem {
+                role: MessageRole::User,
+                content: format!("turn {index}"),
+            })
+            .collect::<Vec<_>>();
+
+        let report = engine
+            .preview_context(
+                "next".to_owned(),
+                "",
+                &history,
+                &ConversationFacts::default(),
+            )
+            .unwrap();
+
+        assert_eq!(report.budget_preset, BudgetPreset::Cheap);
+        assert_eq!(report.raw_recent_turns, 5);
+        assert_eq!(report.included_recent_turns, 2);
+        assert_eq!(report.dropped_recent_turns, 3);
+    }
+
+    #[test]
+    fn context_preview_reports_file_references() {
+        let path = PathBuf::from(format!(
+            "target/harness-context-ref-{}.txt",
+            std::process::id()
+        ));
+        fs::create_dir_all("target").unwrap();
+        fs::write(&path, "small referenced file").unwrap();
+
+        let report = ContextEngine::with_settings(PromptSettings::default())
+            .preview_context(
+                format!("explain @{}", path.display()),
+                "",
+                &[],
+                &ConversationFacts::default(),
+            )
+            .unwrap();
+
+        assert!(
+            report
+                .references
+                .iter()
+                .any(|reference| reference.contains("included"))
+        );
+        let _ = fs::remove_file(path);
     }
 
     #[test]

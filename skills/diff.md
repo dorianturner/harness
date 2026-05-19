@@ -8,6 +8,8 @@ Prefer diff-first reasoning:
 - Recommend the smallest patch that fixes the diff.
 - Avoid asking for whole files unless the diff lacks necessary surrounding context.
 - When writing files, edit only the files implicated by the diff unless the user asks otherwise.
+- When implementing a fix from a diff, emit `apply_patch` rather than prose.
+- If the diff is truncated, rely on the changed-file summary and request only the narrow missing file context.
 
 For reviews:
 - Lead with bugs, regressions, missing tests, or risky behavior.

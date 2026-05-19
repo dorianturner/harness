@@ -39,7 +39,8 @@ impl AccessSettings {
                 self.require_command_confirmation
             }
             crate::core::events::ToolRequest::WriteFile { .. }
-            | crate::core::events::ToolRequest::ApplyPatch { .. } => {
+            | crate::core::events::ToolRequest::ApplyPatch { .. }
+            | crate::core::events::ToolRequest::RollbackLastChange { .. } => {
                 self.require_file_write_confirmation
             }
         }
@@ -89,4 +90,25 @@ fn home_dir() -> Result<PathBuf> {
     env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or_else(|| anyhow!("HOME is not set"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::events::ToolRequest;
+
+    #[test]
+    fn rollback_uses_file_write_confirmation_setting() {
+        let settings = AccessSettings {
+            require_command_confirmation: false,
+            require_file_write_confirmation: true,
+            require_confirmation: None,
+        };
+
+        assert!(
+            settings.requires_confirmation_for(&ToolRequest::RollbackLastChange {
+                summary: "restore file".to_owned(),
+            })
+        );
+    }
 }

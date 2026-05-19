@@ -43,12 +43,20 @@ pub fn command_definitions() -> &'static [CommandDefinition] {
             description: "Immediately compact internal conversation context.",
         },
         CommandDefinition {
+            name: "/rollback",
+            description: "Rollback the most recent successful file-changing tool.",
+        },
+        CommandDefinition {
             name: "/run",
             description: "Run a shell command, using nix develop only when flake.nix is known.",
         },
         CommandDefinition {
             name: "/stats",
             description: "Show detailed usage and cost stats for this conversation.",
+        },
+        CommandDefinition {
+            name: "/context",
+            description: "Preview the compact model context and token budget.",
         },
         CommandDefinition {
             name: "/skills",
