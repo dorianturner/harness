@@ -85,6 +85,7 @@ Useful commands inside the TUI:
 /goal       run a bounded plan/attempt/evaluate loop
 /compact    immediately compact internal conversation context
 /run        run a command; uses nix develop only when flake.nix is known
+/stats      show usage and cost stats for the active conversation
 /access     require or disable confirmation for tools
 /load       load an autosaved conversation
 /delete     delete an old conversation
@@ -111,6 +112,8 @@ The status bar shows last request tokens/cost, cumulative tokens/cost, and an es
 
 ## Goal Mode
 
+Action-oriented prompts such as `write`, `fix`, `add`, `update`, `refactor`, `test`, `build`, `run`, `generate`, and `implement` enter goal mode automatically. Question-style prompts such as `explain bash scripts` remain normal chat unless they also ask for an action.
+
 Use:
 
 ```text
@@ -120,10 +123,10 @@ Use:
 Harness asks the model to iterate:
 
 ```text
-plan -> attempt -> evaluate
+plan -> iterate -> test/evaluate -> refactor -> final evaluate
 ```
 
-Tool results are fed back into the goal loop until the model emits `goal_status: complete` or `goal_status: blocked`, with a bounded iteration guard.
+Tool results are fed back into the goal loop with a bounded iteration guard. A model completion is accepted only after a successful verification command marked with `purpose: test` or `purpose: evaluate`; premature completion is sent back into the loop.
 
 ## Prompt Options
 
@@ -138,16 +141,20 @@ This opens a toggle menu. Filled circles are enabled, hollow circles are disable
 Current modes:
 
 ```text
+Cheap        force terse modes and a smaller request context budget
 Caveman      short simple English
 DSL          structured prompt-friendly sections
 Girlfriend   warm supportive tone, still technical and non-sexual
 Autocompact  context size where older turns fold into prompt DSL
+Max Context  request character budget before recent history is trimmed
 ```
 
-Autocompact defaults to `24000` approximate characters. Set it from the menu, or directly:
+Autocompact defaults to `24000` approximate characters and max context defaults to `16000`. Set them from the menu, or directly:
 
 ```text
+/options cheap on
 /options compact 32000
+/options max-context 16000
 ```
 
 Use `0` to disable automatic compaction.

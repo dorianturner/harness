@@ -47,6 +47,10 @@ pub fn command_definitions() -> &'static [CommandDefinition] {
             description: "Run a shell command, using nix develop only when flake.nix is known.",
         },
         CommandDefinition {
+            name: "/stats",
+            description: "Show detailed usage and cost stats for this conversation.",
+        },
+        CommandDefinition {
             name: "/skills",
             description: "List callable Markdown skills.",
         },

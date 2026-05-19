@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     fs,
     path::PathBuf,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -15,13 +16,13 @@ use ratatui_markdown::{markdown::MarkdownRenderer, theme::ThemeConfig};
 
 use crate::core::commands::command_definitions;
 use crate::core::context::{PromptSettings, SkillSummary, default_skill_library};
-use crate::core::events::{Event, ToolRequest};
+use crate::core::events::{CommandPurpose, Event, ToolRequest};
 use crate::core::model::MessageRole;
 use crate::core::state::AppState;
 use crate::infra::access_store::{AccessSettings, save_access_settings};
 use crate::infra::conversation_store::{
-    delete_conversation, list_conversations, load_conversation as load_saved_conversation,
-    save_conversation,
+    ConversationRecord, delete_conversation, list_conversations,
+    load_conversation as load_saved_conversation, save_conversation,
 };
 use crate::infra::event_bus::EventBus;
 use crate::infra::prompt_store::save_prompt_settings;
@@ -33,6 +34,7 @@ pub struct TuiApp {
     input: String,
     bus: EventBus,
     panel: Option<Panel>,
+    pending_tool_approvals: VecDeque<PendingToolApproval>,
     autocomplete_selected: usize,
     cursor_visible: bool,
     conversation_scroll: u16,
@@ -44,6 +46,13 @@ pub struct TuiApp {
     prompt_history_index: Option<usize>,
     prompt_history_draft: String,
     next_local_tool_id: u64,
+}
+
+#[derive(Clone)]
+struct PendingToolApproval {
+    id: u64,
+    request: ToolRequest,
+    reason: String,
 }
 
 enum Panel {
@@ -76,15 +85,23 @@ enum Panel {
     },
     OptionNumber {
         input: String,
+        kind: NumberOption,
     },
     Access {
         selected: usize,
     },
+    Stats,
     ConfirmTool {
         id: u64,
         request: ToolRequest,
         reason: String,
     },
+}
+
+#[derive(Clone, Copy)]
+enum NumberOption {
+    Autocompact,
+    MaxContext,
 }
 
 impl TuiApp {
@@ -94,6 +111,7 @@ impl TuiApp {
             input: String::new(),
             bus,
             panel: None,
+            pending_tool_approvals: VecDeque::new(),
             autocomplete_selected: 0,
             cursor_visible: true,
             conversation_scroll: 0,
@@ -136,13 +154,24 @@ impl TuiApp {
 
         self.handle_conversation_persistence(event);
 
+        match event {
+            Event::ConversationLoaded { items, .. } => {
+                self.rebuild_prompt_history_from_items(items);
+            }
+            Event::ConversationCleared => {
+                self.prompt_history.clear();
+                self.reset_prompt_history_navigation();
+            }
+            _ => {}
+        }
+
         if let Event::ToolApprovalRequested {
             id,
             request,
             reason,
         } = event
         {
-            self.panel = Some(Panel::ConfirmTool {
+            self.queue_or_show_tool_approval(PendingToolApproval {
                 id: *id,
                 request: request.clone(),
                 reason: reason.clone(),
@@ -353,8 +382,14 @@ impl TuiApp {
                         error: "usage: /run <shell command>".to_owned(),
                     });
                 } else {
-                    self.request_tool(ToolRequest::RunCommand { command: argument });
+                    self.request_tool(ToolRequest::RunCommand {
+                        command: argument,
+                        purpose: CommandPurpose::Other,
+                    });
                 }
+            }
+            "/stats" => {
+                self.panel = Some(Panel::Stats);
             }
             "/skills" => {
                 self.open_skills_panel();
@@ -384,6 +419,7 @@ impl TuiApp {
             InputEvent::Escape => {
                 if let Some(Panel::ConfirmTool { id, request, .. }) = self.panel.take() {
                     self.bus.send(Event::ToolDenied { id, request });
+                    self.show_next_tool_approval();
                 } else {
                     self.panel = None;
                 }
@@ -447,7 +483,7 @@ impl TuiApp {
                 Some(Panel::ProviderApiKey { input, .. }) => {
                     input.pop();
                 }
-                Some(Panel::OptionNumber { input }) => {
+                Some(Panel::OptionNumber { input, .. }) => {
                     input.pop();
                 }
                 _ => {}
@@ -463,7 +499,7 @@ impl TuiApp {
                 Some(Panel::ProviderApiKey { input, .. }) => {
                     input.push(character);
                 }
-                Some(Panel::OptionNumber { input }) if character.is_ascii_digit() => {
+                Some(Panel::OptionNumber { input, .. }) if character.is_ascii_digit() => {
                     input.push(character);
                 }
                 Some(Panel::LoadMenu { names, selected }) if character.is_ascii_digit() => {
@@ -510,6 +546,7 @@ impl TuiApp {
             InputEvent::Submit => match self.panel.take() {
                 Some(Panel::Help) => {}
                 Some(Panel::Skills { .. }) => {}
+                Some(Panel::Stats) => {}
                 Some(Panel::Access { selected }) => {
                     self.toggle_access_option(selected);
                     self.panel = Some(Panel::Access { selected });
@@ -522,17 +559,24 @@ impl TuiApp {
                                 .prompt_settings
                                 .autocompact_threshold_chars
                                 .to_string(),
+                            kind: NumberOption::Autocompact,
+                        });
+                    } else if selected == MAX_CONTEXT_OPTION_INDEX {
+                        self.panel = Some(Panel::OptionNumber {
+                            input: self.state.prompt_settings.max_context_chars.to_string(),
+                            kind: NumberOption::MaxContext,
                         });
                     } else {
                         self.toggle_option(selected);
                         self.panel = Some(Panel::Options { selected });
                     }
                 }
-                Some(Panel::OptionNumber { input }) => {
-                    self.save_autocompact_threshold(input);
+                Some(Panel::OptionNumber { input, kind }) => {
+                    self.save_number_option(input, kind);
                 }
                 Some(Panel::ConfirmTool { id, request, .. }) => {
                     self.bus.send(Event::ToolApproved { id, request });
+                    self.show_next_tool_approval();
                 }
                 Some(Panel::LoadMenu { names, selected }) => {
                     if let Some(name) = names.get(selected) {
@@ -636,8 +680,9 @@ impl TuiApp {
             Panel::DeleteMenu { names, selected } => self.delete_menu_lines(names, *selected),
             Panel::Skills { skills } => self.skills_lines(skills),
             Panel::Options { selected } => self.options_lines(*selected),
-            Panel::OptionNumber { input } => self.option_number_lines(input),
+            Panel::OptionNumber { input, kind } => self.option_number_lines(input, *kind),
             Panel::Access { selected } => self.access_lines(*selected),
+            Panel::Stats => self.stats_lines(),
             Panel::ConfirmTool {
                 request, reason, ..
             } => self.confirm_tool_lines(request, reason),
@@ -887,19 +932,30 @@ impl TuiApp {
         lines
     }
 
-    fn option_number_lines(&self, input: &str) -> Vec<Line<'static>> {
+    fn option_number_lines(&self, input: &str, kind: NumberOption) -> Vec<Line<'static>> {
+        let (title, description, helper) = match kind {
+            NumberOption::Autocompact => (
+                "Autocompact Threshold",
+                "Approximate character count before older conversation turns are folded into prompt DSL.",
+                "Use 0 to disable automatic compaction.",
+            ),
+            NumberOption::MaxContext => (
+                "Max Context",
+                "Approximate character budget for request messages before recent history is trimmed.",
+                "Cheap mode uses 12000 chars regardless of this value.",
+            ),
+        };
+
         vec![
             Line::from(vec![Span::styled(
-                "Autocompact Threshold",
+                title,
                 Style::default()
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
             )]),
             Line::from(""),
-            Line::from(
-                "Approximate character count before older conversation turns are folded into prompt DSL.",
-            ),
-            Line::from("Use 0 to disable automatic compaction."),
+            Line::from(description),
+            Line::from(helper),
             Line::from(""),
             Line::from(vec![
                 Span::styled("chars: ", Style::default().fg(Color::Cyan)),
@@ -947,6 +1003,101 @@ impl TuiApp {
         lines
     }
 
+    fn stats_lines(&self) -> Vec<Line<'static>> {
+        let (user_turns, assistant_turns, system_turns) =
+            conversation_role_counts(&self.state.conversation);
+        let stats_quality = if self.state.usage_stats_available {
+            "available for this saved conversation"
+        } else {
+            "legacy save: prior usage unavailable; new requests will be tracked"
+        };
+        let provider_model = self
+            .state
+            .provider_model
+            .as_ref()
+            .map(|model| format!("{}:{model}", self.state.provider_id))
+            .unwrap_or_else(|| self.state.provider_id.clone());
+        let agent = self
+            .state
+            .agent_phase
+            .as_ref()
+            .map(|phase| format!("{phase} #{}", self.state.agent_iterations))
+            .unwrap_or_else(|| "idle".to_owned());
+        let budget_percent = if self.state.max_context_chars == 0 {
+            0
+        } else {
+            (self.state.estimated_next_input_chars * 100 / self.state.max_context_chars).min(999)
+        };
+        let budget_hint = if self.state.estimated_next_input_chars > self.state.max_context_chars
+            && !self.state.prompt_settings.cheap_mode
+        {
+            "cheap mode recommended"
+        } else {
+            "within configured budget"
+        };
+
+        vec![
+            Line::from(vec![Span::styled(
+                "Conversation Stats",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )]),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("session: ", Style::default().fg(Color::Cyan)),
+                Span::raw(self.conversation_name.clone()),
+            ]),
+            Line::from(vec![
+                Span::styled("provider: ", Style::default().fg(Color::Cyan)),
+                Span::raw(provider_model),
+            ]),
+            Line::from(vec![
+                Span::styled("stats: ", Style::default().fg(Color::Cyan)),
+                Span::raw(stats_quality),
+            ]),
+            Line::from(""),
+            Line::from(format!("requests: {}", self.state.request_count)),
+            Line::from(format!(
+                "last request: {} input / {} output tokens | ${:.6}",
+                self.state.input_tokens, self.state.output_tokens, self.state.last_request_cost_usd
+            )),
+            Line::from(format!(
+                "conversation total: {} input / {} output tokens | ${:.6}",
+                self.state.total_input_tokens,
+                self.state.total_output_tokens,
+                self.state.total_cost_usd
+            )),
+            Line::from(format!(
+                "estimated next input: {} tokens | ${:.6}",
+                self.state.estimated_next_input_tokens, self.state.estimated_next_input_cost_usd
+            )),
+            Line::from(format!(
+                "budget: {} / {} chars ({budget_percent}%) | {budget_hint}",
+                self.state.estimated_next_input_chars, self.state.max_context_chars
+            )),
+            Line::from(""),
+            Line::from(format!(
+                "visible turns: {user_turns} user / {assistant_turns} assistant / {system_turns} system"
+            )),
+            Line::from(format!(
+                "runtime: stream {} | tool {} | agent {agent}",
+                if self.state.is_streaming {
+                    "active"
+                } else {
+                    "idle"
+                },
+                if self.state.is_tool_running {
+                    "active"
+                } else {
+                    "idle"
+                }
+            )),
+            Line::from(""),
+            Line::from("Enter or Esc closes | Ctrl-C quits"),
+        ]
+    }
+
     fn confirm_tool_lines(&self, request: &ToolRequest, reason: &str) -> Vec<Line<'static>> {
         let mut lines = vec![
             Line::from(vec![Span::styled(
@@ -961,9 +1112,10 @@ impl TuiApp {
         ];
 
         match request {
-            ToolRequest::RunCommand { command } => {
+            ToolRequest::RunCommand { command, purpose } => {
                 lines.push(Line::from("Run command:"));
                 lines.push(Line::from(command.clone()));
+                lines.push(Line::from(format!("Purpose: {}", purpose.as_str())));
             }
             ToolRequest::WriteFile { path, content } => {
                 lines.push(Line::from("Write file:"));
@@ -1063,6 +1215,16 @@ impl TuiApp {
                 settings.girlfriend_mode =
                     parse_option_toggle(parts.next(), settings.girlfriend_mode);
             }
+            "cheap" => {
+                let enabled = parse_option_toggle(parts.next(), settings.cheap_mode);
+                settings.cheap_mode = enabled;
+                if enabled {
+                    settings.caveman_mode = true;
+                    settings.dsl_mode = true;
+                    settings.girlfriend_mode = false;
+                    settings.max_context_chars = 12_000;
+                }
+            }
             "compact" | "autocompact" => {
                 let Some(value) = parts.next() else {
                     self.bus.send(Event::PromptSettingsFailed {
@@ -1080,12 +1242,32 @@ impl TuiApp {
 
                 settings.autocompact_threshold_chars = threshold;
             }
+            "context" | "max-context" | "max_context" => {
+                let Some(value) = parts.next() else {
+                    self.bus.send(Event::PromptSettingsFailed {
+                        error: "usage: /options max-context <chars>".to_owned(),
+                    });
+                    return;
+                };
+
+                let Ok(max_context_chars) = value.parse::<usize>() else {
+                    self.bus.send(Event::PromptSettingsFailed {
+                        error: "max context must be a number".to_owned(),
+                    });
+                    return;
+                };
+
+                settings.max_context_chars = max_context_chars;
+                if max_context_chars != 12_000 {
+                    settings.cheap_mode = false;
+                }
+            }
             "reset" => {
                 settings = PromptSettings::default();
             }
             _ => {
                 self.bus.send(Event::PromptSettingsFailed {
-                    error: "usage: /options or /options <caveman|dsl|girlfriend> [on|off|toggle] or /options compact <chars>"
+                    error: "usage: /options or /options <cheap|caveman|dsl|girlfriend> [on|off|toggle] or /options compact <chars> or /options max-context <chars>"
                         .to_owned(),
                 });
                 return;
@@ -1157,7 +1339,7 @@ impl TuiApp {
             .access_settings
             .requires_confirmation_for(&request)
         {
-            self.panel = Some(Panel::ConfirmTool {
+            self.queue_or_show_tool_approval(PendingToolApproval {
                 id,
                 request,
                 reason: "tool access requires confirmation".to_owned(),
@@ -1167,13 +1349,45 @@ impl TuiApp {
         }
     }
 
+    fn queue_or_show_tool_approval(&mut self, approval: PendingToolApproval) {
+        if self.panel.is_some() {
+            self.pending_tool_approvals.push_back(approval);
+            return;
+        }
+
+        self.panel = Some(Panel::ConfirmTool {
+            id: approval.id,
+            request: approval.request,
+            reason: approval.reason,
+        });
+    }
+
+    fn show_next_tool_approval(&mut self) {
+        if let Some(approval) = self.pending_tool_approvals.pop_front() {
+            self.panel = Some(Panel::ConfirmTool {
+                id: approval.id,
+                request: approval.request,
+                reason: approval.reason,
+            });
+        }
+    }
+
     fn toggle_option(&mut self, selected: usize) {
         let mut settings = self.state.prompt_settings.clone();
 
         match selected {
-            0 => settings.caveman_mode = !settings.caveman_mode,
-            1 => settings.dsl_mode = !settings.dsl_mode,
-            2 => settings.girlfriend_mode = !settings.girlfriend_mode,
+            0 => {
+                settings.cheap_mode = !settings.cheap_mode;
+                if settings.cheap_mode {
+                    settings.caveman_mode = true;
+                    settings.dsl_mode = true;
+                    settings.girlfriend_mode = false;
+                    settings.max_context_chars = 12_000;
+                }
+            }
+            1 => settings.caveman_mode = !settings.caveman_mode,
+            2 => settings.dsl_mode = !settings.dsl_mode,
+            3 => settings.girlfriend_mode = !settings.girlfriend_mode,
             _ => return,
         }
 
@@ -1189,22 +1403,33 @@ impl TuiApp {
         }
     }
 
-    fn save_autocompact_threshold(&mut self, input: String) {
-        let threshold = match input.trim().parse::<usize>() {
-            Ok(threshold) => threshold,
+    fn save_number_option(&mut self, input: String, kind: NumberOption) {
+        let value = match input.trim().parse::<usize>() {
+            Ok(value) => value,
             Err(_) => {
                 self.bus.send(Event::PromptSettingsFailed {
-                    error: "autocompact threshold must be a number".to_owned(),
+                    error: "option value must be a number".to_owned(),
                 });
                 self.panel = Some(Panel::Options {
-                    selected: AUTOCOMPACT_OPTION_INDEX,
+                    selected: match kind {
+                        NumberOption::Autocompact => AUTOCOMPACT_OPTION_INDEX,
+                        NumberOption::MaxContext => MAX_CONTEXT_OPTION_INDEX,
+                    },
                 });
                 return;
             }
         };
 
         let mut settings = self.state.prompt_settings.clone();
-        settings.autocompact_threshold_chars = threshold;
+        match kind {
+            NumberOption::Autocompact => settings.autocompact_threshold_chars = value,
+            NumberOption::MaxContext => {
+                settings.max_context_chars = value;
+                if value != 12_000 {
+                    settings.cheap_mode = false;
+                }
+            }
+        }
         match save_prompt_settings(&settings) {
             Ok(()) => {
                 self.bus.send(Event::PromptSettingsUpdated { settings });
@@ -1236,8 +1461,13 @@ impl TuiApp {
 
     fn load_named_conversation(&mut self, name: String) {
         match load_saved_conversation(&name) {
-            Ok(items) => {
-                self.bus.send(Event::ConversationLoaded { name, items });
+            Ok(record) => {
+                self.bus.send(Event::ConversationLoaded {
+                    name,
+                    items: record.items,
+                    usage: record.usage,
+                    usage_available: record.usage_available,
+                });
                 self.scroll_conversation_to_bottom();
             }
             Err(error) => {
@@ -1271,7 +1501,13 @@ impl TuiApp {
             return;
         }
 
-        match save_conversation(&self.conversation_name, &self.state.conversation) {
+        let record = ConversationRecord {
+            items: self.state.conversation.clone(),
+            usage: self.state.usage_stats(),
+            usage_available: true,
+        };
+
+        match save_conversation(&self.conversation_name, &record) {
             Ok(()) => {
                 self.bus.send(Event::ConversationSaved {
                     name: self.conversation_name.clone(),
@@ -1303,6 +1539,18 @@ impl TuiApp {
             }
             _ => {}
         }
+    }
+
+    fn rebuild_prompt_history_from_items(
+        &mut self,
+        items: &[crate::core::state::ConversationItem],
+    ) {
+        self.prompt_history = items
+            .iter()
+            .filter(|item| matches!(item.role, MessageRole::User))
+            .map(|item| item.content.clone())
+            .collect();
+        self.reset_prompt_history_navigation();
     }
 
     fn conversation_lines(&self, width: u16) -> Vec<Line<'static>> {
@@ -1383,6 +1631,14 @@ impl TuiApp {
             )),
             Span::styled("/help", Style::default().fg(Color::Yellow)),
         ];
+
+        if let Some(phase) = &self.state.agent_phase {
+            spans.push(Span::raw(" | agent: "));
+            spans.push(Span::styled(
+                format!("{phase} #{}", self.state.agent_iterations),
+                Style::default().fg(Color::Magenta),
+            ));
+        }
 
         if let Some(message) = &self.state.status_message {
             spans.push(Span::raw(" | "));
@@ -1760,26 +2016,33 @@ struct AccessRow {
     enabled: bool,
 }
 
-const AUTOCOMPACT_OPTION_INDEX: usize = 3;
+const AUTOCOMPACT_OPTION_INDEX: usize = 4;
+const MAX_CONTEXT_OPTION_INDEX: usize = 5;
 
-fn option_rows(settings: &PromptSettings) -> [OptionRow; 4] {
+fn option_rows(settings: &PromptSettings) -> [OptionRow; 6] {
     [
+        OptionRow {
+            label: "Cheap",
+            description: "force terse modes and smaller context budget",
+            enabled: settings.cheap_mode,
+            value: None,
+        },
         OptionRow {
             label: "Caveman",
             description: "short simple English for token thrift",
-            enabled: settings.caveman_mode,
+            enabled: settings.caveman_mode || settings.cheap_mode,
             value: None,
         },
         OptionRow {
             label: "DSL",
             description: "prompt-friendly sections like intent:, plan:, next:",
-            enabled: settings.dsl_mode,
+            enabled: settings.dsl_mode || settings.cheap_mode,
             value: None,
         },
         OptionRow {
             label: "Girlfriend",
             description: "warm affectionate support, still technical",
-            enabled: settings.girlfriend_mode,
+            enabled: settings.girlfriend_mode && !settings.cheap_mode,
             value: None,
         },
         OptionRow {
@@ -1788,11 +2051,17 @@ fn option_rows(settings: &PromptSettings) -> [OptionRow; 4] {
             enabled: true,
             value: Some(format!("{} chars", settings.autocompact_threshold_chars)),
         },
+        OptionRow {
+            label: "Max Context",
+            description: "trim request history after this approximate character budget",
+            enabled: true,
+            value: Some(format!("{} chars", settings.effective_max_context_chars())),
+        },
     ]
 }
 
 fn option_count() -> usize {
-    4
+    6
 }
 
 fn access_rows(settings: &AccessSettings) -> [AccessRow; 2] {
@@ -1812,6 +2081,25 @@ fn access_rows(settings: &AccessSettings) -> [AccessRow; 2] {
 
 fn access_option_count() -> usize {
     2
+}
+
+fn conversation_role_counts(
+    items: &[crate::core::state::ConversationItem],
+) -> (usize, usize, usize) {
+    let user = items
+        .iter()
+        .filter(|item| matches!(item.role, MessageRole::User))
+        .count();
+    let assistant = items
+        .iter()
+        .filter(|item| matches!(item.role, MessageRole::Assistant))
+        .count();
+    let system = items
+        .iter()
+        .filter(|item| matches!(item.role, MessageRole::System))
+        .count();
+
+    (user, assistant, system)
 }
 
 fn parse_option_toggle(value: Option<&str>, current: bool) -> bool {
@@ -2113,5 +2401,118 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(rendered, vec!["abcde", "fghij", "kl"]);
+    }
+
+    #[test]
+    fn tool_approval_requests_are_queued_in_order() {
+        let bus = EventBus::new(16);
+        let mut receiver = bus.subscribe();
+        let mut app = TuiApp::new(
+            bus.clone(),
+            "mock".to_owned(),
+            Some("mock-standard".to_owned()),
+        );
+
+        app.handle_event(&Event::ToolApprovalRequested {
+            id: 1,
+            request: ToolRequest::RunCommand {
+                command: "echo first".to_owned(),
+                purpose: CommandPurpose::Other,
+            },
+            reason: "confirm first".to_owned(),
+        });
+        app.handle_event(&Event::ToolApprovalRequested {
+            id: 2,
+            request: ToolRequest::RunCommand {
+                command: "echo second".to_owned(),
+                purpose: CommandPurpose::Other,
+            },
+            reason: "confirm second".to_owned(),
+        });
+
+        assert!(matches!(app.panel, Some(Panel::ConfirmTool { id: 1, .. })));
+        assert_eq!(app.pending_tool_approvals.len(), 1);
+
+        app.handle_input(InputEvent::Submit);
+
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::ToolApproved { id: 1, .. })
+        ));
+        assert!(matches!(app.panel, Some(Panel::ConfirmTool { id: 2, .. })));
+        assert!(app.pending_tool_approvals.is_empty());
+    }
+
+    #[test]
+    fn loaded_conversation_rebuilds_prompt_history_from_user_turns() {
+        let bus = EventBus::new(16);
+        let mut app = TuiApp::new(bus, "mock".to_owned(), Some("mock-standard".to_owned()));
+        app.prompt_history = vec!["old prompt".to_owned()];
+
+        app.handle_event(&Event::ConversationLoaded {
+            name: "saved".to_owned(),
+            items: vec![
+                crate::core::state::ConversationItem {
+                    role: MessageRole::User,
+                    content: "first".to_owned(),
+                },
+                crate::core::state::ConversationItem {
+                    role: MessageRole::Assistant,
+                    content: "answer".to_owned(),
+                },
+                crate::core::state::ConversationItem {
+                    role: MessageRole::User,
+                    content: "second".to_owned(),
+                },
+            ],
+            usage: Default::default(),
+            usage_available: false,
+        });
+
+        assert_eq!(app.prompt_history, vec!["first", "second"]);
+    }
+
+    #[test]
+    fn stats_command_opens_stats_panel() {
+        let bus = EventBus::new(16);
+        let mut app = TuiApp::new(bus, "mock".to_owned(), Some("mock-standard".to_owned()));
+
+        app.submit_prompt_or_command("/stats".to_owned());
+
+        assert!(matches!(app.panel, Some(Panel::Stats)));
+    }
+
+    #[test]
+    fn stats_panel_includes_usage_details() {
+        let bus = EventBus::new(16);
+        let mut app = TuiApp::new(bus, "openai".to_owned(), Some("gpt-5.4-nano".to_owned()));
+        app.state.request_count = 2;
+        app.state.input_tokens = 10;
+        app.state.output_tokens = 20;
+        app.state.total_input_tokens = 100;
+        app.state.total_output_tokens = 200;
+        app.state.total_cost_usd = 0.12;
+        app.state.estimated_next_input_tokens = 300;
+        app.state.estimated_next_input_chars = 1_200;
+        app.state.max_context_chars = 16_000;
+        app.state.estimated_next_input_cost_usd = 0.01;
+
+        let rendered = app
+            .stats_lines()
+            .into_iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(rendered.contains("openai:gpt-5.4-nano"));
+        assert!(rendered.contains("requests: 2"));
+        assert!(rendered.contains("100 input / 200 output tokens"));
+        assert!(rendered.contains("estimated next input: 300 tokens"));
+        assert!(rendered.contains("budget: 1200 / 16000 chars"));
     }
 }

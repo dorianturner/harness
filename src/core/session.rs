@@ -8,7 +8,7 @@ use serde::Deserialize;
 use tokio::task::JoinHandle;
 
 use crate::core::context::ContextEngine;
-use crate::core::events::{Event, ToolRequest};
+use crate::core::events::{CommandPurpose, Event, ToolRequest};
 use crate::core::model::{ModelEvent, ModelProvider};
 use crate::core::project::ProjectContext;
 use crate::core::state::ConversationItem;
@@ -31,8 +31,7 @@ pub async fn run(bus: EventBus, provider: Arc<dyn ModelProvider>) {
     let mut recent_history: Vec<ConversationItem> = Vec::new();
     let mut compacted_context = String::new();
     let mut current_assistant_response = String::new();
-    let mut active_goal: Option<String> = None;
-    let mut goal_iterations = 0usize;
+    let mut agent_loop: Option<AgentLoop> = None;
 
     while let Ok(event) = events.recv().await {
         match event {
@@ -44,17 +43,41 @@ pub async fn run(bus: EventBus, provider: Arc<dyn ModelProvider>) {
                     continue;
                 }
 
+                let model_text = prepare_user_model_text(&bus, &mut agent_loop, &text);
+                compact_history_to_request_budget(&mut compacted_context, &mut recent_history);
                 let request_history = recent_history.clone();
                 let request_compacted_context = compacted_context.clone();
-                if is_goal_prompt(&text) {
-                    active_goal = Some(text.clone());
-                    goal_iterations = 0;
-                }
                 recent_history.push(ConversationItem {
                     role: crate::core::model::MessageRole::User,
                     content: text.clone(),
                 });
                 compact_history_if_needed(&mut compacted_context, &mut recent_history);
+                current_assistant_response.clear();
+
+                let bus = bus.clone();
+                let provider = provider.clone();
+                active_stream = Some(tokio::spawn(async move {
+                    handle_prompt(
+                        &bus,
+                        provider,
+                        model_text,
+                        request_compacted_context,
+                        request_history,
+                    )
+                    .await;
+                }));
+            }
+            Event::InternalPromptSubmitted { text } => {
+                if active_stream
+                    .as_ref()
+                    .is_some_and(|task| !task.is_finished())
+                {
+                    continue;
+                }
+
+                compact_history_to_request_budget(&mut compacted_context, &mut recent_history);
+                let request_history = recent_history.clone();
+                let request_compacted_context = compacted_context.clone();
                 current_assistant_response.clear();
 
                 let bus = bus.clone();
@@ -75,10 +98,11 @@ pub async fn run(bus: EventBus, provider: Arc<dyn ModelProvider>) {
             }
             Event::ModelStreamFinished => {
                 if !current_assistant_response.is_empty() {
-                    if goal_is_done(&current_assistant_response) {
-                        active_goal = None;
-                        goal_iterations = 0;
-                    }
+                    handle_agent_response_status(
+                        &bus,
+                        &mut agent_loop,
+                        &current_assistant_response,
+                    );
                     recent_history.push(ConversationItem {
                         role: crate::core::model::MessageRole::Assistant,
                         content: std::mem::take(&mut current_assistant_response),
@@ -107,11 +131,21 @@ pub async fn run(bus: EventBus, provider: Arc<dyn ModelProvider>) {
                 recent_history.clear();
                 compacted_context.clear();
                 current_assistant_response.clear();
+                agent_loop = None;
+                bus.send(Event::AgentStatusUpdated {
+                    phase: None,
+                    iterations: 0,
+                });
             }
             Event::ConversationLoaded { items, .. } => {
                 recent_history = items.clone();
                 compacted_context.clear();
                 current_assistant_response.clear();
+                agent_loop = None;
+                bus.send(Event::AgentStatusUpdated {
+                    phase: None,
+                    iterations: 0,
+                });
                 compact_history_if_needed(&mut compacted_context, &mut recent_history);
             }
             Event::ConversationCompactRequested => {
@@ -189,51 +223,57 @@ pub async fn run(bus: EventBus, provider: Arc<dyn ModelProvider>) {
             }
             Event::ToolRunFinished {
                 command,
-                environment: _,
+                environment,
+                purpose,
                 exit_code,
                 stdout,
                 stderr,
             } => {
                 recent_history.push(system_history_item(format_tool_history(
-                    &command, exit_code, &stdout, &stderr,
+                    &command,
+                    purpose,
+                    &environment,
+                    exit_code,
+                    &stdout,
+                    &stderr,
                 )));
                 compact_history_if_needed(&mut compacted_context, &mut recent_history);
-                continue_goal_if_needed(&bus, &active_goal, &mut goal_iterations);
+                handle_agent_tool_run_result(&bus, &mut agent_loop, &command, purpose, exit_code);
             }
             Event::ToolRunFailed { command, error } => {
                 recent_history.push(system_history_item(format!(
                     "Command failed: `{command}`\nerror: {error}"
                 )));
                 compact_history_if_needed(&mut compacted_context, &mut recent_history);
-                continue_goal_if_needed(&bus, &active_goal, &mut goal_iterations);
+                handle_agent_tool_failure(&bus, &mut agent_loop);
             }
             Event::ToolWriteFinished { path, bytes } => {
                 recent_history.push(system_history_item(format!(
                     "File write completed: `{path}` ({bytes} bytes)."
                 )));
                 compact_history_if_needed(&mut compacted_context, &mut recent_history);
-                continue_goal_if_needed(&bus, &active_goal, &mut goal_iterations);
+                handle_agent_file_change_success(&bus, &mut agent_loop);
             }
             Event::ToolWriteFailed { path, error } => {
                 recent_history.push(system_history_item(format!(
                     "File write failed: `{path}`\nerror: {error}"
                 )));
                 compact_history_if_needed(&mut compacted_context, &mut recent_history);
-                continue_goal_if_needed(&bus, &active_goal, &mut goal_iterations);
+                handle_agent_tool_failure(&bus, &mut agent_loop);
             }
             Event::ToolPatchFinished { changed_files } => {
                 recent_history.push(system_history_item(format!(
                     "Patch applied successfully. Changed files: {changed_files}."
                 )));
                 compact_history_if_needed(&mut compacted_context, &mut recent_history);
-                continue_goal_if_needed(&bus, &active_goal, &mut goal_iterations);
+                handle_agent_file_change_success(&bus, &mut agent_loop);
             }
             Event::ToolPatchFailed { error } => {
                 recent_history.push(system_history_item(format!(
                     "Patch application failed.\nerror: {error}"
                 )));
                 compact_history_if_needed(&mut compacted_context, &mut recent_history);
-                continue_goal_if_needed(&bus, &active_goal, &mut goal_iterations);
+                handle_agent_tool_failure(&bus, &mut agent_loop);
             }
             Event::QuitRequested => {
                 if let Some(task) = active_stream.take() {
@@ -260,34 +300,284 @@ pub async fn run(bus: EventBus, provider: Arc<dyn ModelProvider>) {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct AgentLoop {
+    goal: String,
+    phase: AgentPhase,
+    iterations: usize,
+    last_test_command: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AgentPhase {
+    Plan,
+    Iterate,
+    TestEvaluate,
+    Refactor,
+    FinalEvaluate,
+    Complete,
+    Blocked,
+}
+
+impl AgentPhase {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::Iterate => "iterate",
+            Self::TestEvaluate => "test/evaluate",
+            Self::Refactor => "refactor",
+            Self::FinalEvaluate => "final evaluate",
+            Self::Complete => "complete",
+            Self::Blocked => "blocked",
+        }
+    }
+}
+
+const MAX_GOAL_ITERATIONS: usize = 8;
+
 fn is_goal_prompt(text: &str) -> bool {
     text.trim_start().starts_with("GOAL:")
 }
 
-fn goal_is_done(text: &str) -> bool {
+fn goal_status(text: &str) -> Option<AgentPhase> {
     let text = text.to_ascii_lowercase();
-    text.contains("goal_status: complete") || text.contains("goal_status: blocked")
+    if text.contains("goal_status: complete") {
+        Some(AgentPhase::Complete)
+    } else if text.contains("goal_status: blocked") {
+        Some(AgentPhase::Blocked)
+    } else {
+        None
+    }
 }
 
-fn continue_goal_if_needed(bus: &EventBus, active_goal: &Option<String>, iterations: &mut usize) {
-    let Some(goal) = active_goal else {
+fn prepare_user_model_text(
+    bus: &EventBus,
+    agent_loop: &mut Option<AgentLoop>,
+    text: &str,
+) -> String {
+    if is_goal_prompt(text) {
+        let goal = extract_goal_text(text);
+        *agent_loop = Some(AgentLoop {
+            goal: goal.clone(),
+            phase: AgentPhase::Plan,
+            iterations: 0,
+            last_test_command: None,
+        });
+        emit_agent_status(bus, agent_loop);
+        return agent_phase_prompt(&goal, AgentPhase::Plan, 0);
+    }
+
+    if classify_prompt(text) == PromptKind::Task {
+        *agent_loop = Some(AgentLoop {
+            goal: text.trim().to_owned(),
+            phase: AgentPhase::Plan,
+            iterations: 0,
+            last_test_command: None,
+        });
+        emit_agent_status(bus, agent_loop);
+        return agent_phase_prompt(text.trim(), AgentPhase::Plan, 0);
+    }
+
+    text.to_owned()
+}
+
+fn extract_goal_text(text: &str) -> String {
+    text.trim_start()
+        .strip_prefix("GOAL:")
+        .unwrap_or(text)
+        .trim()
+        .to_owned()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PromptKind {
+    Chat,
+    Task,
+}
+
+fn classify_prompt(text: &str) -> PromptKind {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('/') {
+        return PromptKind::Chat;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    let action_like = [
+        "create",
+        "write",
+        "edit",
+        "fix",
+        "add",
+        "update",
+        "refactor",
+        "test",
+        "build",
+        "run",
+        "generate",
+        "implement",
+    ]
+    .iter()
+    .any(|verb| contains_word(&lower, verb));
+
+    if action_like {
+        return PromptKind::Task;
+    }
+
+    PromptKind::Chat
+}
+
+fn contains_word(text: &str, word: &str) -> bool {
+    text.split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+        .any(|part| part == word)
+}
+
+fn handle_agent_response_status(
+    bus: &EventBus,
+    agent_loop: &mut Option<AgentLoop>,
+    response: &str,
+) {
+    let Some(loop_state) = agent_loop else {
         return;
     };
 
-    const MAX_GOAL_ITERATIONS: usize = 8;
-    if *iterations >= MAX_GOAL_ITERATIONS {
+    match goal_status(response) {
+        Some(AgentPhase::Blocked) => {
+            loop_state.phase = AgentPhase::Blocked;
+            emit_agent_status(bus, agent_loop);
+            *agent_loop = None;
+            bus.send(Event::AgentStatusUpdated {
+                phase: None,
+                iterations: 0,
+            });
+        }
+        Some(AgentPhase::Complete) if loop_state.phase == AgentPhase::Complete => {
+            loop_state.phase = AgentPhase::Complete;
+            emit_agent_status(bus, agent_loop);
+            *agent_loop = None;
+            bus.send(Event::AgentStatusUpdated {
+                phase: None,
+                iterations: 0,
+            });
+        }
+        Some(AgentPhase::Complete) => {
+            let prompt = format!(
+                "{}\n\nYou reported `goal_status: complete` before final evaluation passed. Continue the loop: use tools if needed, run a narrow `run_command` with purpose `test` or `evaluate`, then refactor minimally and final-evaluate before completion.",
+                agent_phase_prompt(&loop_state.goal, loop_state.phase, loop_state.iterations)
+            );
+            continue_agent_with_prompt(bus, loop_state, prompt);
+        }
+        _ => {}
+    }
+}
+
+fn handle_agent_file_change_success(bus: &EventBus, agent_loop: &mut Option<AgentLoop>) {
+    let Some(loop_state) = agent_loop else {
+        return;
+    };
+
+    loop_state.phase = if loop_state.phase == AgentPhase::Refactor {
+        AgentPhase::FinalEvaluate
+    } else {
+        AgentPhase::TestEvaluate
+    };
+    continue_agent_phase(bus, loop_state);
+}
+
+fn handle_agent_tool_run_result(
+    bus: &EventBus,
+    agent_loop: &mut Option<AgentLoop>,
+    command: &str,
+    purpose: CommandPurpose,
+    exit_code: Option<i32>,
+) {
+    let Some(loop_state) = agent_loop else {
+        return;
+    };
+
+    let passed = exit_code == Some(0) && purpose.is_evaluation();
+    if purpose.is_evaluation() {
+        loop_state.last_test_command = Some(command.to_owned());
+    }
+    if passed {
+        if loop_state.phase == AgentPhase::FinalEvaluate {
+            loop_state.phase = AgentPhase::Complete;
+            emit_agent_status_for_loop(bus, loop_state);
+            continue_agent_phase(bus, loop_state);
+            return;
+        }
+
+        loop_state.phase = AgentPhase::Refactor;
+    } else if matches!(
+        loop_state.phase,
+        AgentPhase::TestEvaluate | AgentPhase::FinalEvaluate
+    ) {
+        loop_state.phase = AgentPhase::Iterate;
+    }
+
+    continue_agent_phase(bus, loop_state);
+}
+
+fn handle_agent_tool_failure(bus: &EventBus, agent_loop: &mut Option<AgentLoop>) {
+    let Some(loop_state) = agent_loop else {
+        return;
+    };
+
+    if matches!(
+        loop_state.phase,
+        AgentPhase::TestEvaluate | AgentPhase::FinalEvaluate
+    ) {
+        loop_state.phase = AgentPhase::Iterate;
+    }
+    continue_agent_phase(bus, loop_state);
+}
+
+fn continue_agent_phase(bus: &EventBus, loop_state: &mut AgentLoop) {
+    let prompt = agent_phase_prompt(&loop_state.goal, loop_state.phase, loop_state.iterations);
+    continue_agent_with_prompt(bus, loop_state, prompt);
+}
+
+fn continue_agent_with_prompt(bus: &EventBus, loop_state: &mut AgentLoop, prompt: String) {
+    if loop_state.iterations >= MAX_GOAL_ITERATIONS {
         bus.send(Event::CommandFailed {
             error: "goal loop stopped after 8 tool iterations".to_owned(),
         });
         return;
     }
 
-    *iterations += 1;
-    bus.send(Event::UserPromptSubmitted {
-        text: format!(
-            "{goal}\n\nTool output is now available in the conversation. Continue the plan -> attempt -> evaluate loop. If complete, say `goal_status: complete`."
-        ),
+    loop_state.iterations += 1;
+    emit_agent_status_for_loop(bus, loop_state);
+    bus.send(Event::InternalPromptSubmitted { text: prompt });
+}
+
+fn emit_agent_status(bus: &EventBus, agent_loop: &Option<AgentLoop>) {
+    if let Some(loop_state) = agent_loop {
+        emit_agent_status_for_loop(bus, loop_state);
+    } else {
+        bus.send(Event::AgentStatusUpdated {
+            phase: None,
+            iterations: 0,
+        });
+    }
+}
+
+fn emit_agent_status_for_loop(bus: &EventBus, loop_state: &AgentLoop) {
+    bus.send(Event::AgentStatusUpdated {
+        phase: Some(loop_state.phase.label().to_owned()),
+        iterations: loop_state.iterations,
     });
+}
+
+fn agent_phase_prompt(goal: &str, phase: AgentPhase, iteration: usize) -> String {
+    if phase == AgentPhase::Complete {
+        return format!(
+            "goal: |\n  {goal}\nphase: complete\niteration: {iteration}\nrules: final evaluation passed; summarize briefly; include goal_status: complete"
+        );
+    }
+
+    format!(
+        "goal: |\n  {goal}\nphase: {}\niteration: {iteration}\nrules: use tools when needed; choose project-relative paths; verify with run_command purpose test/evaluate; complete only after final eval",
+        phase.label()
+    )
 }
 
 async fn handle_prompt(
@@ -310,6 +600,12 @@ async fn handle_prompt(
 
     bus.send(Event::RequestEstimated {
         input_tokens: estimate_request_tokens(&request),
+        input_chars: estimate_request_chars(&request),
+        max_context_chars: load_prompt_settings()
+            .map(|settings| settings.effective_max_context_chars())
+            .unwrap_or_else(|_| {
+                crate::core::context::PromptSettings::default().effective_max_context_chars()
+            }),
     });
     bus.send(Event::ModelStreamStarted);
 
@@ -361,6 +657,14 @@ fn estimate_tokens(text: &str) -> usize {
     text.chars().count().div_ceil(4).max(1)
 }
 
+fn estimate_request_chars(request: &crate::core::model::ModelRequest) -> usize {
+    request
+        .messages
+        .iter()
+        .map(|message| message.content.chars().count() + 16)
+        .sum()
+}
+
 fn compact_history_if_needed(
     compacted_context: &mut String,
     recent_history: &mut Vec<ConversationItem>,
@@ -377,6 +681,23 @@ fn compact_history_if_needed(
 
     while estimated_context_chars(compacted_context, recent_history) > threshold
         && recent_history.len() > 6
+    {
+        compact_history_now(compacted_context, recent_history);
+    }
+}
+
+fn compact_history_to_request_budget(
+    compacted_context: &mut String,
+    recent_history: &mut Vec<ConversationItem>,
+) {
+    let threshold = load_prompt_settings()
+        .map(|settings| settings.effective_max_context_chars())
+        .unwrap_or_else(|_| {
+            crate::core::context::PromptSettings::default().effective_max_context_chars()
+        });
+
+    while estimated_context_chars(compacted_context, recent_history) > threshold
+        && recent_history.len() > 4
     {
         compact_history_now(compacted_context, recent_history);
     }
@@ -476,18 +797,95 @@ fn system_history_item(content: String) -> ConversationItem {
 
 fn format_tool_history(
     command: &str,
+    purpose: crate::core::events::CommandPurpose,
+    environment: &str,
     exit_code: Option<i32>,
     stdout: &str,
     stderr: &str,
 ) -> String {
-    format!(
-        "Command completed: `{command}`\nexit: {}\nstdout:\n{}\nstderr:\n{}",
-        exit_code
-            .map(|code| code.to_string())
-            .unwrap_or_else(|| "unknown".to_owned()),
-        truncate_for_history(stdout, 2_000),
-        truncate_for_history(stderr, 2_000)
-    )
+    compress_tool_history(command, purpose, environment, exit_code, stdout, stderr)
+}
+
+fn compress_tool_history(
+    command: &str,
+    purpose: crate::core::events::CommandPurpose,
+    environment: &str,
+    exit_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> String {
+    let exit = exit_code
+        .map(|code| code.to_string())
+        .unwrap_or_else(|| "unknown".to_owned());
+    let mut output = format!(
+        "command_result:\n  command: `{command}`\n  purpose: {}\n  environment: {environment}\n  exit: {exit}\n",
+        purpose.as_str()
+    );
+
+    let success = exit_code == Some(0);
+    if success && stderr.trim().is_empty() {
+        output.push_str("  status: ok\n");
+        if !stdout.trim().is_empty() {
+            output.push_str("  stdout_summary: |\n");
+            append_indented_block(&mut output, &first_last_lines(stdout, 8), 4, 800);
+        }
+    } else {
+        output.push_str("  important_lines: |\n");
+        append_indented_block(&mut output, &important_tool_lines(stdout, stderr), 4, 1_200);
+        if !stdout.trim().is_empty() {
+            output.push_str("  stdout: |\n");
+            append_indented_block(&mut output, &first_last_lines(stdout, 10), 4, 800);
+        }
+        if !stderr.trim().is_empty() {
+            output.push_str("  stderr: |\n");
+            append_indented_block(&mut output, &first_last_lines(stderr, 14), 4, 1_200);
+        }
+    }
+
+    truncate_for_history(&output, 2_000)
+}
+
+fn important_tool_lines(stdout: &str, stderr: &str) -> String {
+    let mut lines = Vec::new();
+    for line in stdout.lines().chain(stderr.lines()) {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("error")
+            || lower.contains("failed")
+            || lower.contains("failure")
+            || lower.contains("panicked")
+            || lower.contains("assert")
+            || lower.contains("test ")
+            || lower.contains(".rs:")
+            || lower.contains(".toml")
+            || lower.contains(".nix")
+            || lower.contains(".sh")
+        {
+            lines.push(line.trim().to_owned());
+        }
+    }
+
+    if lines.is_empty() {
+        first_last_lines(&format!("{stdout}\n{stderr}"), 12)
+    } else {
+        lines.join("\n")
+    }
+}
+
+fn first_last_lines(text: &str, max_lines: usize) -> String {
+    let lines = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>();
+    if lines.len() <= max_lines {
+        return lines.join("\n");
+    }
+
+    let head = max_lines / 2;
+    let tail = max_lines.saturating_sub(head);
+    let mut output = lines[..head].join("\n");
+    output.push_str("\n[...omitted...]\n");
+    output.push_str(&lines[lines.len() - tail..].join("\n"));
+    output
 }
 
 fn truncate_for_history(text: &str, max_chars: usize) -> String {
@@ -505,7 +903,7 @@ async fn handle_tool_request(
     environment: CommandEnvironment,
 ) {
     match request {
-        ToolRequest::RunCommand { command } => {
+        ToolRequest::RunCommand { command, purpose } => {
             bus.send(Event::ToolRunStarted {
                 command: command.clone(),
             });
@@ -514,6 +912,7 @@ async fn handle_tool_request(
                 Ok(output) => {
                     bus.send(Event::ToolRunFinished {
                         command,
+                        purpose,
                         environment: output.environment.label().to_owned(),
                         exit_code: output.exit_code,
                         stdout: output.stdout,
@@ -615,7 +1014,7 @@ fn request_tool_approval(bus: &EventBus, request: ToolRequest) {
 
 fn tool_busy_event(request: ToolRequest) -> Event {
     match request {
-        ToolRequest::RunCommand { command } => Event::ToolRunFailed {
+        ToolRequest::RunCommand { command, .. } => Event::ToolRunFailed {
             command,
             error: "another tool command is already running".to_owned(),
         },
@@ -648,16 +1047,25 @@ fn parse_tool_requests(response: &str) -> Vec<ToolRequest> {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ModelToolCall {
-    RunCommand { command: String },
-    WriteFile { path: String, content: String },
-    ApplyPatch { patch: String },
+    RunCommand {
+        command: String,
+        #[serde(default)]
+        purpose: CommandPurpose,
+    },
+    WriteFile {
+        path: String,
+        content: String,
+    },
+    ApplyPatch {
+        patch: String,
+    },
 }
 
 impl ModelToolCall {
     fn into_request(self) -> Option<ToolRequest> {
         match self {
-            Self::RunCommand { command } if !command.trim().is_empty() => {
-                Some(ToolRequest::RunCommand { command })
+            Self::RunCommand { command, purpose } if !command.trim().is_empty() => {
+                Some(ToolRequest::RunCommand { command, purpose })
             }
             Self::WriteFile { path, content } if !path.trim().is_empty() => {
                 Some(ToolRequest::WriteFile { path, content })
@@ -687,6 +1095,7 @@ mod tests {
         let environment = choose_command_environment(
             &ToolRequest::RunCommand {
                 command: "cargo test".to_owned(),
+                purpose: CommandPurpose::Test,
             },
             false,
             "",
@@ -704,6 +1113,7 @@ mod tests {
         let environment = choose_command_environment(
             &ToolRequest::RunCommand {
                 command: "cargo test".to_owned(),
+                purpose: CommandPurpose::Test,
             },
             false,
             "",
@@ -721,6 +1131,7 @@ mod tests {
         let environment = choose_command_environment(
             &ToolRequest::RunCommand {
                 command: "cargo test".to_owned(),
+                purpose: CommandPurpose::Test,
             },
             true,
             "",
@@ -755,9 +1166,137 @@ mod tests {
     #[test]
     fn goal_status_detection_handles_complete_and_blocked() {
         assert!(is_goal_prompt("GOAL:\nfix tests"));
-        assert!(goal_is_done("goal_status: complete"));
-        assert!(goal_is_done("goal_status: blocked"));
-        assert!(!goal_is_done("evaluate: not done yet"));
+        assert_eq!(
+            goal_status("goal_status: complete"),
+            Some(AgentPhase::Complete)
+        );
+        assert_eq!(
+            goal_status("goal_status: blocked"),
+            Some(AgentPhase::Blocked)
+        );
+        assert_eq!(goal_status("evaluate: not done yet"), None);
+    }
+
+    #[test]
+    fn task_classifier_separates_actions_from_questions() {
+        assert_eq!(
+            classify_prompt("write me a bash script to print hello world"),
+            PromptKind::Task
+        );
+        assert_eq!(classify_prompt("explain bash scripts"), PromptKind::Chat);
+        assert_eq!(classify_prompt("/compact"), PromptKind::Chat);
+    }
+
+    #[test]
+    fn parses_run_command_purpose_and_defaults_old_json() {
+        let response = r#"
+```harness-tool
+{"type":"run_command","command":"bash -n hello.sh","purpose":"test"}
+```
+```harness-tool
+{"type":"run_command","command":"pwd"}
+```
+"#;
+
+        let requests = parse_tool_requests(response);
+
+        assert!(matches!(
+            &requests[0],
+            ToolRequest::RunCommand {
+                purpose: CommandPurpose::Test,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &requests[1],
+            ToolRequest::RunCommand {
+                purpose: CommandPurpose::Other,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn tool_history_compression_preserves_failures_and_paths() {
+        let history = compress_tool_history(
+            "cargo test",
+            CommandPurpose::Test,
+            "plain shell",
+            Some(101),
+            &format!("{}\ntest result: FAILED", "noise\n".repeat(100)),
+            "error: failed at src/lib.rs:42\nassertion failed",
+        );
+
+        assert!(history.contains("command_result:"));
+        assert!(history.contains("purpose: test"));
+        assert!(history.contains("exit: 101"));
+        assert!(history.contains("src/lib.rs:42"));
+        assert!(history.len() <= 2_100);
+    }
+
+    #[test]
+    fn agent_phase_prompt_is_compact_dsl() {
+        let prompt = agent_phase_prompt("write hello.sh", AgentPhase::Iterate, 2);
+
+        assert!(prompt.contains("goal: |"));
+        assert!(prompt.contains("phase: iterate"));
+        assert!(prompt.contains("iteration: 2"));
+        assert!(!prompt.contains("Work autonomously"));
+    }
+
+    #[test]
+    fn agent_phase_machine_moves_through_evaluation_and_refactor() {
+        let bus = EventBus::new(16);
+        let mut agent_loop = Some(AgentLoop {
+            goal: "write hello script".to_owned(),
+            phase: AgentPhase::Iterate,
+            iterations: 0,
+            last_test_command: None,
+        });
+
+        handle_agent_file_change_success(&bus, &mut agent_loop);
+        assert_eq!(agent_loop.as_ref().unwrap().phase, AgentPhase::TestEvaluate);
+
+        handle_agent_tool_run_result(
+            &bus,
+            &mut agent_loop,
+            "bash -n hello.sh",
+            CommandPurpose::Test,
+            Some(0),
+        );
+        assert_eq!(agent_loop.as_ref().unwrap().phase, AgentPhase::Refactor);
+
+        handle_agent_file_change_success(&bus, &mut agent_loop);
+        assert_eq!(
+            agent_loop.as_ref().unwrap().phase,
+            AgentPhase::FinalEvaluate
+        );
+
+        handle_agent_tool_run_result(
+            &bus,
+            &mut agent_loop,
+            "bash -n hello.sh",
+            CommandPurpose::Evaluate,
+            Some(0),
+        );
+        assert_eq!(agent_loop.as_ref().unwrap().phase, AgentPhase::Complete);
+    }
+
+    #[test]
+    fn premature_complete_keeps_agent_loop_active() {
+        let bus = EventBus::new(16);
+        let mut agent_loop = Some(AgentLoop {
+            goal: "write hello script".to_owned(),
+            phase: AgentPhase::Iterate,
+            iterations: 0,
+            last_test_command: None,
+        });
+
+        handle_agent_response_status(&bus, &mut agent_loop, "goal_status: complete");
+
+        let loop_state = agent_loop.as_ref().unwrap();
+        assert_eq!(loop_state.phase, AgentPhase::Iterate);
+        assert_eq!(loop_state.iterations, 1);
     }
 
     #[test]

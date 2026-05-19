@@ -3,14 +3,23 @@ use std::{env, fs, path::PathBuf};
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 
-use crate::core::state::ConversationItem;
+use crate::core::state::{ConversationItem, ConversationUsageStats};
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ConversationRecord {
+    pub items: Vec<ConversationItem>,
+    pub usage: ConversationUsageStats,
+    pub usage_available: bool,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct StoredConversation {
     items: Vec<ConversationItem>,
+    #[serde(default)]
+    usage: ConversationUsageStats,
 }
 
-pub fn save_conversation(name: &str, items: &[ConversationItem]) -> Result<()> {
+pub fn save_conversation(name: &str, record: &ConversationRecord) -> Result<()> {
     let path = conversation_path(name)?;
     let parent = path
         .parent()
@@ -24,7 +33,8 @@ pub fn save_conversation(name: &str, items: &[ConversationItem]) -> Result<()> {
     })?;
 
     let stored = StoredConversation {
-        items: items.to_vec(),
+        items: record.items.clone(),
+        usage: record.usage.clone(),
     };
     let contents =
         serde_json::to_string_pretty(&stored).context("failed to serialize conversation")?;
@@ -33,14 +43,11 @@ pub fn save_conversation(name: &str, items: &[ConversationItem]) -> Result<()> {
         .with_context(|| format!("failed to write conversation to {}", path.display()))
 }
 
-pub fn load_conversation(name: &str) -> Result<Vec<ConversationItem>> {
+pub fn load_conversation(name: &str) -> Result<ConversationRecord> {
     let path = conversation_path(name)?;
     let contents = fs::read_to_string(&path)
         .with_context(|| format!("failed to read conversation from {}", path.display()))?;
-    let stored: StoredConversation =
-        serde_json::from_str(&contents).context("failed to parse conversation")?;
-
-    Ok(stored.items)
+    parse_conversation(&contents)
 }
 
 pub fn delete_conversation(name: &str) -> Result<()> {
@@ -123,4 +130,62 @@ fn home_dir() -> Result<PathBuf> {
     env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or_else(|| anyhow!("HOME is not set"))
+}
+
+fn parse_conversation(contents: &str) -> Result<ConversationRecord> {
+    let value: serde_json::Value =
+        serde_json::from_str(contents).context("failed to parse conversation")?;
+    let usage_available = value.get("usage").is_some();
+    let stored: StoredConversation =
+        serde_json::from_value(value).context("failed to parse conversation")?;
+
+    Ok(ConversationRecord {
+        items: stored.items,
+        usage: stored.usage,
+        usage_available,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::model::MessageRole;
+
+    #[test]
+    fn parses_legacy_conversation_without_usage() {
+        let record =
+            parse_conversation(r#"{"items":[{"role":"User","content":"hello"}]}"#).unwrap();
+
+        assert_eq!(record.items.len(), 1);
+        assert_eq!(record.usage.request_count, 0);
+        assert!(!record.usage_available);
+    }
+
+    #[test]
+    fn parses_conversation_usage_stats() {
+        let record = parse_conversation(
+            r#"{
+                "items":[{"role":"User","content":"hello"}],
+                "usage":{
+                    "request_count":2,
+                    "input_tokens":10,
+                    "output_tokens":20,
+                    "total_cost_usd":0.5,
+                    "last_input_tokens":4,
+                    "last_output_tokens":8,
+                    "last_request_cost_usd":0.2,
+                    "estimated_next_input_tokens":30,
+                    "estimated_next_input_cost_usd":0.1,
+                    "provider_id":"openai",
+                    "provider_model":"gpt-5.4-nano"
+                }
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(record.items[0].role, MessageRole::User);
+        assert_eq!(record.usage.request_count, 2);
+        assert_eq!(record.usage.input_tokens, 10);
+        assert!(record.usage_available);
+    }
 }

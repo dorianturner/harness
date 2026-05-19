@@ -38,12 +38,13 @@ impl ContextEngine {
         compacted_context: &str,
         recent_history: &[ConversationItem],
     ) -> Result<ModelRequest> {
+        let is_internal_agent_prompt = is_internal_agent_prompt(&user_text);
         let mut messages = vec![ModelMessage {
             role: MessageRole::System,
             content: self.system_prompt(&user_text, compacted_context)?,
         }];
 
-        for item in recent_history {
+        for item in budget_recent_history(recent_history, &user_text, &self.settings) {
             messages.push(ModelMessage {
                 role: item.role.clone(),
                 content: item.content.clone(),
@@ -55,7 +56,9 @@ impl ContextEngine {
             content: user_text,
         });
 
-        Ok(ModelRequest { messages })
+        Ok(ModelRequest {
+            messages: budget_request_messages(messages, &self.settings, is_internal_agent_prompt),
+        })
     }
 
     fn system_prompt(&self, user_text: &str, compacted_context: &str) -> Result<String> {
@@ -71,10 +74,10 @@ impl ContextEngine {
             prompt.push_str(compacted_context.trim());
         }
 
-        append_referenced_diff(&mut prompt, user_text);
+        append_referenced_diff(&mut prompt, user_text, &self.settings);
 
         if called_skills.is_empty() {
-            append_referenced_files(&mut prompt, user_text);
+            append_referenced_files(&mut prompt, user_text, &self.settings);
             return Ok(prompt);
         }
 
@@ -87,7 +90,7 @@ impl ContextEngine {
             ));
         }
 
-        append_referenced_files(&mut prompt, user_text);
+        append_referenced_files(&mut prompt, user_text, &self.settings);
         Ok(prompt)
     }
 }
@@ -98,7 +101,9 @@ pub struct PromptSettings {
     pub caveman_mode: bool,
     pub dsl_mode: bool,
     pub girlfriend_mode: bool,
+    pub cheap_mode: bool,
     pub autocompact_threshold_chars: usize,
+    pub max_context_chars: usize,
 }
 
 impl Default for PromptSettings {
@@ -107,7 +112,9 @@ impl Default for PromptSettings {
             caveman_mode: false,
             dsl_mode: false,
             girlfriend_mode: true,
+            cheap_mode: false,
             autocompact_threshold_chars: 24_000,
+            max_context_chars: 16_000,
         }
     }
 }
@@ -128,19 +135,43 @@ impl PromptSettings {
     fn enabled_prompt_fragments(&self) -> Vec<&'static str> {
         let mut names = vec!["default-response"];
 
-        if self.caveman_mode {
+        if self.caveman_mode || self.cheap_mode {
             names.push("caveman-mode");
         }
 
-        if self.dsl_mode {
+        if self.dsl_mode || self.cheap_mode {
             names.push("dsl-mode");
         }
 
-        if self.girlfriend_mode {
+        if self.girlfriend_mode && !self.cheap_mode {
             names.push("girlfriend-mode");
         }
 
         names
+    }
+
+    pub fn effective_max_context_chars(&self) -> usize {
+        if self.cheap_mode {
+            12_000
+        } else {
+            self.max_context_chars.max(4_000)
+        }
+    }
+
+    fn recent_tail_turns(&self, is_internal_agent_prompt: bool) -> usize {
+        if self.cheap_mode || is_internal_agent_prompt {
+            2
+        } else {
+            4
+        }
+    }
+
+    fn diff_limit_chars(&self) -> usize {
+        if self.cheap_mode {
+            16 * 1024
+        } else {
+            24 * 1024
+        }
     }
 }
 
@@ -324,7 +355,7 @@ fn references_diff(text: &str) -> bool {
         .any(|token| matches!(token, "@diff" | "@gitdiff"))
 }
 
-fn append_referenced_diff(prompt: &mut String, user_text: &str) {
+fn append_referenced_diff(prompt: &mut String, user_text: &str, settings: &PromptSettings) {
     if !references_diff(user_text) {
         return;
     }
@@ -336,7 +367,17 @@ fn append_referenced_diff(prompt: &mut String, user_text: &str) {
         }
         Ok(diff) => {
             prompt.push_str("\n<git-diff>\n");
-            prompt.push_str(&truncate_chars(&diff, 64 * 1024));
+            let summary = diff_summary(&diff);
+            if !summary.is_empty() {
+                prompt.push_str("<summary>\n");
+                prompt.push_str(&summary);
+                prompt.push_str("</summary>\n");
+            }
+            prompt.push_str(&truncate_context_block(
+                "git-diff",
+                &diff,
+                settings.diff_limit_chars(),
+            ));
             prompt.push_str("\n</git-diff>\n");
         }
         Err(error) => {
@@ -385,17 +426,7 @@ fn git_output<const N: usize>(args: [&str; N]) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_owned();
-    }
-
-    let mut truncated = text.chars().take(max_chars).collect::<String>();
-    truncated.push_str("\n[diff truncated]");
-    truncated
-}
-
-fn append_referenced_files(prompt: &mut String, user_text: &str) {
+fn append_referenced_files(prompt: &mut String, user_text: &str, settings: &PromptSettings) {
     let files = called_file_paths(user_text);
     if files.is_empty() {
         return;
@@ -403,11 +434,22 @@ fn append_referenced_files(prompt: &mut String, user_text: &str) {
 
     prompt.push_str("\n\nReferenced files:\n");
     for path in files {
-        match read_referenced_file(&path) {
-            Ok(content) => {
+        match read_referenced_file(&path, 32 * 1024) {
+            Ok(ReferencedFile::Content(content)) => {
                 prompt.push_str(&format!(
                     "\n<file path=\"{}\">\n{}\n</file>\n",
-                    path, content
+                    path,
+                    truncate_context_block(
+                        "file",
+                        &content,
+                        settings.effective_max_context_chars() / 2
+                    )
+                ));
+            }
+            Ok(ReferencedFile::TooLarge { bytes }) => {
+                prompt.push_str(&format!(
+                    "\n<file path=\"{}\" omitted=\"too-large\" bytes=\"{}\">Request narrower context for this file before editing it.</file>\n",
+                    path, bytes
                 ));
             }
             Err(error) => {
@@ -420,7 +462,12 @@ fn append_referenced_files(prompt: &mut String, user_text: &str) {
     }
 }
 
-fn read_referenced_file(path: &str) -> Result<String> {
+enum ReferencedFile {
+    Content(String),
+    TooLarge { bytes: u64 },
+}
+
+fn read_referenced_file(path: &str, max_bytes: u64) -> Result<ReferencedFile> {
     if path.trim().is_empty() || path.contains("..") || path.starts_with('/') {
         return Err(anyhow!("invalid file reference"));
     }
@@ -429,11 +476,137 @@ fn read_referenced_file(path: &str) -> Result<String> {
     if !metadata.is_file() {
         return Err(anyhow!("not a file"));
     }
-    if metadata.len() > 128 * 1024 {
-        return Err(anyhow!("file is larger than 128 KiB"));
+    if metadata.len() > max_bytes {
+        return Ok(ReferencedFile::TooLarge {
+            bytes: metadata.len(),
+        });
     }
 
-    fs::read_to_string(path).with_context(|| format!("failed to read @{path}"))
+    fs::read_to_string(path)
+        .map(ReferencedFile::Content)
+        .with_context(|| format!("failed to read @{path}"))
+}
+
+fn diff_summary(diff: &str) -> String {
+    let mut files = BTreeSet::new();
+    for line in diff.lines() {
+        if let Some(path) = line.strip_prefix("diff --git a/") {
+            if let Some((_, right)) = path.split_once(" b/") {
+                files.insert(right.to_owned());
+            }
+        }
+    }
+
+    if files.is_empty() {
+        return String::new();
+    }
+
+    let mut summary = String::from("changed_files:\n");
+    for file in files.into_iter().take(80) {
+        summary.push_str("  - ");
+        summary.push_str(&file);
+        summary.push('\n');
+    }
+    summary
+}
+
+pub fn truncate_context_block(label: &str, text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+
+    let mut truncated = text.chars().take(max_chars).collect::<String>();
+    truncated.push_str(&format!("\n[{label} truncated]"));
+    truncated
+}
+
+fn is_internal_agent_prompt(text: &str) -> bool {
+    text.contains("agent_phase:")
+}
+
+fn budget_recent_history<'a>(
+    recent_history: &'a [ConversationItem],
+    user_text: &str,
+    settings: &PromptSettings,
+) -> Vec<&'a ConversationItem> {
+    let tail = settings.recent_tail_turns(is_internal_agent_prompt(user_text));
+    let start = recent_history.len().saturating_sub(tail);
+
+    recent_history
+        .iter()
+        .enumerate()
+        .filter(|(index, item)| *index >= start || should_keep_history_item(item))
+        .map(|(_, item)| item)
+        .collect()
+}
+
+fn should_keep_history_item(item: &ConversationItem) -> bool {
+    if !matches!(item.role, MessageRole::System) {
+        return false;
+    }
+
+    let content = item.content.to_ascii_lowercase();
+    [
+        "error", "failed", "exit:", ".rs", ".toml", ".nix", ".sh", "test",
+    ]
+    .iter()
+    .any(|needle| content.contains(needle))
+}
+
+pub fn budget_request_messages(
+    messages: Vec<ModelMessage>,
+    settings: &PromptSettings,
+    is_internal_agent_prompt: bool,
+) -> Vec<ModelMessage> {
+    if messages.len() <= 2 {
+        return messages;
+    }
+
+    let max_chars = settings.effective_max_context_chars();
+    let system = messages.first().cloned();
+    let user = messages.last().cloned();
+    let mut kept_middle = Vec::new();
+    let mut used = system.as_ref().map(message_chars).unwrap_or_default()
+        + user.as_ref().map(message_chars).unwrap_or_default();
+    let tail = settings.recent_tail_turns(is_internal_agent_prompt);
+    let middle = &messages[1..messages.len() - 1];
+
+    for (reverse_index, message) in middle.iter().rev().enumerate() {
+        let is_tail = reverse_index < tail;
+        let cost = message_chars(message);
+        if is_tail || used + cost <= max_chars || important_history_message(message) {
+            used = used.saturating_add(cost);
+            kept_middle.push(message.clone());
+        }
+        if used >= max_chars && !is_tail {
+            break;
+        }
+    }
+
+    kept_middle.reverse();
+    let mut budgeted = Vec::new();
+    if let Some(system) = system {
+        budgeted.push(system);
+    }
+    budgeted.extend(kept_middle);
+    if let Some(user) = user {
+        budgeted.push(user);
+    }
+    budgeted
+}
+
+fn important_history_message(message: &ModelMessage) -> bool {
+    matches!(message.role, MessageRole::System) && {
+        let content = message.content.to_ascii_lowercase();
+        content.contains("failed")
+            || content.contains("error")
+            || content.contains("exit:")
+            || content.contains("test")
+    }
+}
+
+fn message_chars(message: &ModelMessage) -> usize {
+    message.content.chars().count() + 16
 }
 
 fn skill_description(content: &str) -> String {
@@ -571,6 +744,96 @@ mod tests {
         assert!(system.contains("prompt-skill name=\"caveman-mode\""));
         assert!(system.contains("prompt-skill name=\"dsl-mode\""));
         assert!(system.contains("prompt-skill name=\"girlfriend-mode\""));
+    }
+
+    #[test]
+    fn cheap_mode_forces_terse_prompt_fragments() {
+        let engine = ContextEngine::with_settings(PromptSettings {
+            cheap_mode: true,
+            caveman_mode: false,
+            dsl_mode: false,
+            girlfriend_mode: true,
+            ..PromptSettings::default()
+        });
+
+        let request = engine
+            .build_request("save tokens".to_owned(), "", &[])
+            .unwrap();
+        let system = &request.messages[0].content;
+
+        assert!(system.contains("prompt-skill name=\"caveman-mode\""));
+        assert!(system.contains("prompt-skill name=\"dsl-mode\""));
+        assert!(!system.contains("prompt-skill name=\"girlfriend-mode\""));
+    }
+
+    #[test]
+    fn budget_request_keeps_current_prompt_and_trims_old_history() {
+        let settings = PromptSettings {
+            max_context_chars: 500,
+            ..PromptSettings::default()
+        };
+        let mut messages = vec![ModelMessage {
+            role: MessageRole::System,
+            content: "system".to_owned(),
+        }];
+        for index in 0..12 {
+            messages.push(ModelMessage {
+                role: MessageRole::Assistant,
+                content: format!("old {index} {}", "x".repeat(900)),
+            });
+        }
+        messages.push(ModelMessage {
+            role: MessageRole::User,
+            content: "current prompt".to_owned(),
+        });
+
+        let budgeted = budget_request_messages(messages, &settings, false);
+
+        assert_eq!(budgeted.first().unwrap().content, "system");
+        assert_eq!(budgeted.last().unwrap().content, "current prompt");
+        assert!(budgeted.len() < 14);
+    }
+
+    #[test]
+    fn internal_agent_history_tail_is_smaller() {
+        let settings = PromptSettings::default();
+        let history = (0..5)
+            .map(|index| ConversationItem {
+                role: MessageRole::User,
+                content: format!("turn {index}"),
+            })
+            .collect::<Vec<_>>();
+
+        let kept = budget_recent_history(&history, "agent_phase: iterate", &settings);
+
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].content, "turn 3");
+        assert_eq!(kept[1].content, "turn 4");
+    }
+
+    #[test]
+    fn diff_summary_lists_changed_files() {
+        let summary = diff_summary(
+            "diff --git a/src/a.rs b/src/a.rs\n@@\n+one\ndiff --git a/README.md b/README.md\n@@\n+two",
+        );
+
+        assert!(summary.contains("src/a.rs"));
+        assert!(summary.contains("README.md"));
+    }
+
+    #[test]
+    fn large_file_reference_returns_metadata_instead_of_contents() {
+        let path = PathBuf::from(format!(
+            "target/harness-large-ref-{}.txt",
+            std::process::id()
+        ));
+        fs::create_dir_all("target").unwrap();
+        fs::write(&path, "x".repeat(64 * 1024)).unwrap();
+
+        let result = read_referenced_file(path.to_str().unwrap(), 32 * 1024).unwrap();
+
+        assert!(matches!(result, ReferencedFile::TooLarge { .. }));
+        let _ = fs::remove_file(path);
     }
 
     #[test]

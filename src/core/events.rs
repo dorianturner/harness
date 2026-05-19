@@ -1,18 +1,60 @@
 use crate::core::context::PromptSettings;
-use crate::core::state::ConversationItem;
+use crate::core::state::{ConversationItem, ConversationUsageStats};
 use crate::infra::access_store::AccessSettings;
 
 #[derive(Clone, Debug)]
 pub enum ToolRequest {
-    RunCommand { command: String },
-    WriteFile { path: String, content: String },
-    ApplyPatch { patch: String },
+    RunCommand {
+        command: String,
+        purpose: CommandPurpose,
+    },
+    WriteFile {
+        path: String,
+        content: String,
+    },
+    ApplyPatch {
+        patch: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandPurpose {
+    Test,
+    Evaluate,
+    Build,
+    Inspect,
+    #[default]
+    Other,
+}
+
+impl CommandPurpose {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Test => "test",
+            Self::Evaluate => "evaluate",
+            Self::Build => "build",
+            Self::Inspect => "inspect",
+            Self::Other => "other",
+        }
+    }
+
+    pub fn is_evaluation(self) -> bool {
+        matches!(self, Self::Test | Self::Evaluate)
+    }
 }
 
 #[derive(Clone)]
 pub enum Event {
     UserPromptSubmitted {
         text: String,
+    },
+    InternalPromptSubmitted {
+        text: String,
+    },
+    AgentStatusUpdated {
+        phase: Option<String>,
+        iterations: usize,
     },
     ModelStreamStarted,
     ModelTokenReceived {
@@ -28,6 +70,8 @@ pub enum Event {
     ConversationLoaded {
         name: String,
         items: Vec<ConversationItem>,
+        usage: ConversationUsageStats,
+        usage_available: bool,
     },
     ConversationSaved {
         name: String,
@@ -49,6 +93,8 @@ pub enum Event {
     },
     RequestEstimated {
         input_tokens: usize,
+        input_chars: usize,
+        max_context_chars: usize,
     },
     ProviderConfigureRequested {
         provider_id: String,
@@ -96,6 +142,7 @@ pub enum Event {
     },
     ToolRunFinished {
         command: String,
+        purpose: CommandPurpose,
         environment: String,
         exit_code: Option<i32>,
         stdout: String,
