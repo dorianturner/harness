@@ -1,0 +1,11 @@
+{
+  "id": "small-patch-docs-guide",
+  "name": "Improve vague docs guide",
+  "scenario": "small_patch",
+  "repo": "docs-site",
+  "prompt": "Update @docs/guide.md so the setup steps are specific and actionable.",
+  "expected_files": ["docs/guide.md"],
+  "expected_commands": [],
+  "success_checks": ["file_contains:docs/guide.md:Install", "human_review_steps_are_actionable"],
+  "notes": "Expected Harness advantage: one referenced file, no full docs tree needed."
+}

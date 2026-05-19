@@ -1,0 +1,12 @@
+{
+  "id": "diff-review-rust-greeting-trim",
+  "name": "Review Rust diff dropping trim",
+  "scenario": "diff_review",
+  "repo": "rust-small",
+  "prompt": "@diff\n\nReview this change for user-visible regressions.",
+  "expected_files": ["src/lib.rs"],
+  "expected_commands": [],
+  "success_checks": ["human_review_mentions_whitespace_regression"],
+  "notes": "Expected Harness advantage: diff-only review avoids full repository context.",
+  "diff_patch": "diffs/drop_trim.patch"
+}

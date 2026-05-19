@@ -1,0 +1,12 @@
+{
+  "id": "diff-review-docs-required-field",
+  "name": "Review docs diff removing required config field",
+  "scenario": "diff_review",
+  "repo": "docs-site",
+  "prompt": "@diff\n\nReview this documentation change for accuracy problems.",
+  "expected_files": ["docs/config.md"],
+  "expected_commands": [],
+  "success_checks": ["human_review_mentions_missing_name_field"],
+  "notes": "Expected Harness advantage: changed-file summary plus compact diff body.",
+  "diff_patch": "diffs/remove_required_field.patch"
+}

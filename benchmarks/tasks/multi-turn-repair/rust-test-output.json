@@ -1,0 +1,15 @@
+{
+  "id": "multi-turn-rust-test-output",
+  "name": "Repair from compact Rust test output",
+  "scenario": "multi_turn_repair",
+  "repo": "rust-small",
+  "prompt": "The latest test output shows failures. Repair the implementation and rerun the focused tests.",
+  "expected_files": ["src/lib.rs"],
+  "expected_commands": ["cargo test"],
+  "success_checks": ["command:cargo test", "file_contains:src/lib.rs:left + right", "file_contains:src/lib.rs:value % 2 == 0"],
+  "notes": "Seed transcript simulates prior failed tool output without needing full logs.",
+  "seed_transcript": [
+    {"role":"User","content":"Run the tests and fix failures."},
+    {"role":"System","content":"command_result:\n  command: `cargo test`\n  purpose: test\n  environment: plain-shell\n  exit: 101\n  important_lines: |\n    add_sums_numbers failed at src/lib.rs:2\n    even_detection_is_correct failed at src/lib.rs:6"}
+  ]
+}

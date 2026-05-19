@@ -334,6 +334,28 @@ cargo check
 cargo test
 ```
 
+## Local Token Benchmarks
+
+Harness ships with a local benchmark pack for measuring its own context/token efficiency without calling a model:
+
+```bash
+cargo run -- benchmark preview
+```
+
+This writes JSONL records to:
+
+```text
+benchmarks/results/harness-preview.jsonl
+```
+
+The benchmark pack has 15 tasks across diff review, small patch, multi-turn repair, long-history continuation, and file-reference scenarios. Each task is measured in `cheap`, `balanced`, and `thorough` budget presets. Use the generated Harness records as the local baseline when comparing against Codex or Claude Code results from external benchmark runs.
+
+More details are in:
+
+```text
+benchmarks/README.md
+```
+
 Build the installable package:
 
 ```bash

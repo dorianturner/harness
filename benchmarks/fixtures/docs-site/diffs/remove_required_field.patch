@@ -1,0 +1,10 @@
+diff --git a/docs/config.md b/docs/config.md
+--- a/docs/config.md
++++ b/docs/config.md
+@@ -4,6 +4,5 @@ The application reads settings from `config/app.json`.
+ 
+ Required fields:
+ 
+-- `name`
+ - `port`
+ - `log_level`

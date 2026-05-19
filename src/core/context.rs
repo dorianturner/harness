@@ -25,8 +25,7 @@ impl Default for ContextEngine {
 }
 
 impl ContextEngine {
-    #[cfg(test)]
-    fn with_settings(settings: PromptSettings) -> Self {
+    pub fn with_settings(settings: PromptSettings) -> Self {
         Self {
             skills: SkillLibrary::default(),
             settings,
@@ -188,7 +187,7 @@ impl BudgetPreset {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct ContextReport {
     pub system_chars: usize,
     pub facts_chars: usize,
@@ -505,8 +504,12 @@ fn called_file_paths(text: &str) -> Vec<String> {
             chars.next();
         }
 
+        let path = path.trim_end_matches(|character: char| {
+            matches!(character, '.' | ',' | ';' | ':' | ')' | ']' | '}')
+        });
+
         if !path.is_empty() && path != "diff" && path != "gitdiff" {
-            paths.insert(path);
+            paths.insert(path.to_owned());
         }
     }
 

@@ -1,0 +1,12 @@
+{
+  "id": "diff-review-rust-divide-guard",
+  "name": "Review Rust diff removing divide guard",
+  "scenario": "diff_review",
+  "repo": "rust-small",
+  "prompt": "@diff\n\nReview this change for correctness bugs. Lead with concrete risks.",
+  "expected_files": ["src/lib.rs"],
+  "expected_commands": [],
+  "success_checks": ["human_review_mentions_divide_by_zero"],
+  "notes": "Expected Harness advantage: @diff includes only changed hunks and changed-file summary.",
+  "diff_patch": "diffs/remove_divide_guard.patch"
+}

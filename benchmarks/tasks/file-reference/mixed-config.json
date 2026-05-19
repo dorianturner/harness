@@ -1,0 +1,11 @@
+{
+  "id": "file-reference-mixed-config",
+  "name": "Analyze one JS config file",
+  "scenario": "file_reference",
+  "repo": "mixed-app",
+  "prompt": "Inspect @src/config.js and propose the smallest safe patch for invalid numeric environment values.",
+  "expected_files": ["src/config.js"],
+  "expected_commands": [],
+  "success_checks": ["human_review_mentions_retries_and_timeout_fallbacks"],
+  "notes": "Expected Harness advantage: direct file reference plus patch auto-skill."
+}

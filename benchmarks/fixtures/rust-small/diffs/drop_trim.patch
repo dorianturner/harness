@@ -1,0 +1,10 @@
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -15,5 +15,5 @@ pub fn divide(left: i32, right: i32) -> Option<i32> {
+ }
+ 
+ pub fn greeting(name: &str) -> String {
+-    format!("Hello, {}", name.trim())
++    format!("Hello, {}", name)
+ }

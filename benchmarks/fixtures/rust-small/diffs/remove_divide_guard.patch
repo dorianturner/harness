@@ -1,0 +1,16 @@
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -7,9 +7,5 @@ pub fn is_even(value: i32) -> bool {
+ }
+ 
+ pub fn divide(left: i32, right: i32) -> Option<i32> {
+-    if right == 0 {
+-        None
+-    } else {
+-        Some(left / right)
+-    }
++    Some(left / right)
+ }
+ 
+ pub fn greeting(name: &str) -> String {

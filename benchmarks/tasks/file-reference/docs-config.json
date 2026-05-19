@@ -1,0 +1,11 @@
+{
+  "id": "file-reference-docs-config",
+  "name": "Use one config doc",
+  "scenario": "file_reference",
+  "repo": "docs-site",
+  "prompt": "Using @docs/config.md, summarize only the required settings and any mismatch with @config/app.json.",
+  "expected_files": ["docs/config.md", "config/app.json"],
+  "expected_commands": [],
+  "success_checks": ["human_review_mentions_name_port_log_level"],
+  "notes": "Expected Harness advantage: only two explicit file references are injected."
+}

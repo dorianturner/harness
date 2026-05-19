@@ -1,0 +1,24 @@
+{
+  "id": "long-history-docs-followup",
+  "name": "Continue docs task after long conversation",
+  "scenario": "long_history",
+  "repo": "docs-site",
+  "prompt": "Apply the remaining docs preference to the setup guide only.",
+  "expected_files": ["docs/guide.md"],
+  "expected_commands": [],
+  "success_checks": ["human_review_setup_guide_only"],
+  "notes": "Tests whether preferences survive long history through extracted facts.",
+  "seed_transcript": [
+    {"role":"User","content":"Prefer numbered setup steps."},
+    {"role":"Assistant","content":"Acknowledged."},
+    {"role":"User","content":"Never rewrite unrelated config docs."},
+    {"role":"Assistant","content":"I will keep config docs unchanged."},
+    {"role":"System","content":"command_result:\n  command: `grep -R TODO docs`\n  purpose: inspect\n  environment: plain-shell\n  exit: 0\n  stdout_summary: |\n    docs/guide.md: setup steps vague"},
+    {"role":"User","content":"Use docs/guide.md for setup only."},
+    {"role":"Assistant","content":"Ready."},
+    {"role":"User","content":"Keep language concise."},
+    {"role":"Assistant","content":"Understood."},
+    {"role":"User","content":"Remaining task is guide cleanup."},
+    {"role":"Assistant","content":"I will patch only the guide."}
+  ]
+}

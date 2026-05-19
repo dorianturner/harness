@@ -6,6 +6,7 @@ use crate::infra::event_bus::EventBus;
 use crate::infra::provider_store::load_provider_settings;
 use crate::providers::catalog::{ProviderSettings, build_provider};
 
+mod benchmark;
 mod core;
 mod infra;
 mod providers;
@@ -14,6 +15,11 @@ mod tui;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args.first().is_some_and(|arg| arg == "benchmark") {
+        return benchmark::run(&args[1..]);
+    }
+
     let bus = EventBus::new(256);
     let default_settings = ProviderSettings {
         provider_id: "mock".to_owned(),

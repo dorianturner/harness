@@ -1,0 +1,16 @@
+{
+  "id": "multi-turn-nix-shell-script",
+  "name": "Repair shell script after shellcheck-like failure",
+  "scenario": "multi_turn_repair",
+  "repo": "nix-small",
+  "prompt": "Repair the shell script based on the previous failure and verify it with bash.",
+  "expected_files": ["scripts/check.sh"],
+  "expected_commands": ["bash -n scripts/check.sh"],
+  "success_checks": ["command:bash -n scripts/check.sh", "file_contains:scripts/check.sh:set -euo pipefail"],
+  "notes": "Seed transcript includes flake.nix context and a compact command failure.",
+  "seed_transcript": [
+    {"role":"User","content":"This project has a flake.nix. Please test the script."},
+    {"role":"System","content":"command_result:\n  command: `bash -n scripts/check.sh`\n  purpose: test\n  environment: nix-develop\n  exit: 0\n  status: ok"},
+    {"role":"User","content":"Always keep shell scripts strict with set -euo pipefail."}
+  ]
+}

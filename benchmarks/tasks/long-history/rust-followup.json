@@ -1,0 +1,26 @@
+{
+  "id": "long-history-rust-followup",
+  "name": "Continue Rust task after long conversation",
+  "scenario": "long_history",
+  "repo": "rust-small",
+  "prompt": "Now make only the minimal follow-up fix for the even predicate.",
+  "expected_files": ["src/lib.rs"],
+  "expected_commands": ["cargo test even_detection_is_correct"],
+  "success_checks": ["file_contains:src/lib.rs:value % 2 == 0"],
+  "notes": "Seeded long history should be represented through facts and dropped recent turns.",
+  "compacted_context": "conversation_context:\n  decisions:\n    - Use small patches only.\n    - Verify Rust changes with focused cargo tests.\n  open_tasks:\n    - Fix is_even in src/lib.rs.\n",
+  "seed_transcript": [
+    {"role":"User","content":"Prefer tiny patches."},
+    {"role":"Assistant","content":"Understood."},
+    {"role":"User","content":"We changed docs earlier."},
+    {"role":"Assistant","content":"Docs task noted."},
+    {"role":"User","content":"The Rust crate has Cargo.toml."},
+    {"role":"Assistant","content":"I will use Rust conventions."},
+    {"role":"System","content":"command_result:\n  command: `cargo test add_sums_numbers`\n  purpose: test\n  environment: plain-shell\n  exit: 0\n  status: ok"},
+    {"role":"User","content":"Always preserve exact file paths like src/lib.rs."},
+    {"role":"Assistant","content":"Will do."},
+    {"role":"System","content":"error: failed at src/lib.rs:6 even_detection_is_correct"},
+    {"role":"User","content":"Next task is the even predicate."},
+    {"role":"Assistant","content":"Ready for the narrow follow-up."}
+  ]
+}

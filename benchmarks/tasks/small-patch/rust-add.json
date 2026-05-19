@@ -1,0 +1,11 @@
+{
+  "id": "small-patch-rust-add",
+  "name": "Fix Rust add implementation",
+  "scenario": "small_patch",
+  "repo": "rust-small",
+  "prompt": "Fix the failing add implementation in @src/lib.rs and verify with the narrowest useful command.",
+  "expected_files": ["src/lib.rs"],
+  "expected_commands": ["cargo test add_sums_numbers"],
+  "success_checks": ["command:cargo test add_sums_numbers", "file_contains:src/lib.rs:left + right"],
+  "notes": "Expected Harness advantage: @file plus patch skill should avoid broad context."
+}

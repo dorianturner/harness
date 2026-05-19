@@ -1,0 +1,11 @@
+{
+  "id": "file-reference-rust-lib",
+  "name": "Explain one Rust file",
+  "scenario": "file_reference",
+  "repo": "rust-small",
+  "prompt": "Explain the bugs and smallest fixes in @src/lib.rs.",
+  "expected_files": ["src/lib.rs"],
+  "expected_commands": [],
+  "success_checks": ["human_review_mentions_add_and_even"],
+  "notes": "Expected Harness advantage: direct @file avoids broad repo scan."
+}
