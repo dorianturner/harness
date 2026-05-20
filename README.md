@@ -1,4 +1,4 @@
-# Harness
+# Harness (Entirely vibe prompted)
 
 Harness is a Nix-first terminal AI coding runtime. It is built around typed events, provider-independent model adapters, local conversation persistence, Markdown skills, and reproducible command execution through `nix develop`.
 
